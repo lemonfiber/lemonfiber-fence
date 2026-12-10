@@ -257,7 +257,7 @@ dependencies = [
 
 [[package]]
 name = "lemonfiber-fence"
-version = "0.19.0"
+version = "0.19.1"
 dependencies = [
  "getrandom 0.4.3",
  "lemonfiber-outward",
