@@ -172,18 +172,29 @@ impl Refusal {
 ///
 /// Why it is not: the socket cannot be opened, or the kernel refused to bind it.
 pub fn listening() -> Result<Socket, String> {
-    let unbound = |why: std::io::Error| format!("the refusal log cannot listen: {why}");
-    let socket = Socket::new(
+    let socket = listened(Socket::new(
         Domain::from(NETLINK),
         Type::RAW,
         Some(Protocol::from(NETFILTER)),
-    )
-    .map_err(unbound)?;
-    socket.set_recv_buffer_size(BUFFERED).map_err(unbound)?;
-    socket.send(&binding(GROUP)).map_err(unbound)?;
+    ))?;
+    listened(socket.set_recv_buffer_size(BUFFERED))?;
+    listened(socket.send(&binding(GROUP)))?;
     let mut answer = vec![0; LARGEST];
-    let read = (&socket).read(&mut answer).map_err(unbound)?;
+    let read = listened((&socket).read(&mut answer))?;
     acknowledged(answer.get(..read).unwrap_or_default()).map(|()| socket)
+}
+
+/// What `done`, a step of binding the listener, came to: why the refusal log cannot
+/// listen where it failed.
+///
+/// # Errors
+///
+/// Where it failed, naming why.
+fn listened<T>(done: std::io::Result<T>) -> Result<T, String> {
+    match done {
+        Ok(done) => Ok(done),
+        Err(why) => Err(format!("the refusal log cannot listen: {why}")),
+    }
 }
 
 /// The request binding a listener to `group`, copying the first [`SNAPLEN`] bytes of each

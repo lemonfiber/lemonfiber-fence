@@ -2,8 +2,8 @@ use std::io::Read;
 use std::net::IpAddr;
 
 use super::{
-    acknowledged, binding, destination, listening, question, refused, reported, reporting, Refusal,
-    GROUP,
+    acknowledged, binding, destination, listened, listening, question, refused, reported,
+    reporting, Refusal, GROUP,
 };
 
 fn address(said: &str) -> IpAddr {
@@ -194,6 +194,13 @@ fn only_an_acknowledgement_without_an_error_binds_the_listener() {
 /// says so in the log's own words.
 #[test]
 fn a_listener_the_kernel_refuses_says_why() {
+    assert_eq!(
+        listened::<()>(Err(std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        ))),
+        Err("the refusal log cannot listen: permission denied".to_owned())
+    );
+    assert_eq!(listened(Ok(7)), Ok(7));
     let listened = listening();
     assert!(
         listened.as_ref().map_or_else(
