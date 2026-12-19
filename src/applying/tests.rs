@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 
-use super::{applied, holding, holding_either, probed, Held, Installed, Nft, Ran};
+use super::{applied, holding, holding_any, probed, probed_reported, Held, Installed, Nft, Ran};
 use crate::rules::{ruleset, PROBE, TABLE};
 
 /// An `nft` answering each call with the next of `answers`, and recording what it was
@@ -235,13 +235,13 @@ fn a_table_holding_a_service_inside_the_stack_is_in_force_only_with_its_own_rule
     }
 }
 
-/// The health check holds either ruleset whole to be in force, so one image answers for a
-/// fenced service and a service held inside the stack, and a table holding half of each
-/// is not in force.
+/// The health check holds one of the rulesets whole to be in force, so one image answers
+/// for a fenced service, a service held inside the stack and one reporting its refusals,
+/// and a table holding parts of each is not in force.
 #[test]
-fn health_holds_either_ruleset_whole() {
+fn health_holds_one_ruleset_whole() {
     let refusing = Fake::answering(vec![Ok(ran(true, LISTED, ""))]);
-    assert_eq!(holding_either(&refusing, TABLE), Ok(()));
+    assert_eq!(holding_any(&refusing, TABLE), Ok(()));
     let inside = Fake::answering(vec![Ok(ran(
         true,
         "set inside_v4 set inside_v6 set barred_v4 set barred_v6 chain output \
@@ -250,20 +250,183 @@ fn health_holds_either_ruleset_whole() {
          tcp dport 53 redirect to :53530",
         "",
     ))]);
-    assert_eq!(holding_either(&inside, TABLE), Ok(()));
+    assert_eq!(holding_any(&inside, TABLE), Ok(()));
     let halves = Fake::answering(vec![Ok(ran(
         true,
         "set refused_v4 set inside_v4 chain output",
         "",
     ))]);
     assert_eq!(
-        holding_either(&halves, TABLE),
+        holding_any(&halves, TABLE),
         Err(
-            "the table lemonfiber_fence holds neither ruleset whole: it lacks set refused_v6 to \
-             refuse every private address, and set inside_v6 to hold its service inside the stack"
+            "the table lemonfiber_fence holds no ruleset whole: it lacks set refused_v6 to \
+             refuse every private address, set inside_v6 to hold its service inside the stack, \
+             and set inside_v6 to report what it refuses there"
                 .to_owned()
         )
     );
+    let reported = Fake::answering(vec![Ok(ran(true, REPORTED, ""))]);
+    assert_eq!(holding_any(&reported, TABLE), Ok(()));
     let gone = Fake::answering(vec![Ok(ran(false, "", "No such file or directory\n"))]);
-    assert!(holding_either(&gone, TABLE).is_err());
+    assert!(holding_any(&gone, TABLE).is_err());
+}
+
+/// The table as the kernel lists it once the ruleset holding a service inside the stack
+/// and reporting its refusals is in force, read from `nft list table` after `nft -f` took
+/// that ruleset, less its neighbour discovery rule.
+const REPORTED: &str = "table inet lemonfiber_fence {
+\tset inside_v4 {
+\t\ttype ipv4_addr
+\t\tflags interval
+\t\tauto-merge
+\t\telements = { 172.30.7.0/24 }
+\t}
+
+\tset inside_v6 {
+\t\ttype ipv6_addr
+\t\tflags interval
+\t\tauto-merge
+\t}
+
+\tset barred_v4 {
+\t\ttype ipv4_addr
+\t\tflags interval
+\t\tauto-merge
+\t\telements = { 172.30.7.0/31, 172.30.7.255,
+\t\t\t     203.0.113.9 }
+\t}
+
+\tset barred_v6 {
+\t\ttype ipv6_addr
+\t\tflags interval
+\t\tauto-merge
+\t}
+
+\tset passes_v4 {
+\t\ttype ipv4_addr . inet_service
+\t\telements = { 0.250.250.254 . 41234,
+\t\t\t     172.17.0.1 . 8080 }
+\t}
+
+\tset passes_v6 {
+\t\ttype ipv6_addr . inet_service
+\t}
+
+\tchain output {
+\t\ttype filter hook output priority filter; policy accept;
+\t\tmeta mark 0x00004c46 ct mark set meta mark
+\t\tip daddr 127.0.0.11 ct direction original meta mark != 0x00004c46 goto refused
+\t\tip daddr 127.0.0.11 ct direction original ct mark != 0x00004c46 goto refused
+\t\tct state established,related accept
+\t\toif \"lo\" ip daddr != 127.0.0.11 accept
+\t\toif \"lo\" meta nfproto ipv6 accept
+\t\tmeta mark 0x00004c46 ct mark 0x00004c46 ip daddr 127.0.0.11 meta l4proto { tcp, udp } ct original proto-dst 53 accept
+\t\tfib daddr type unicast ip daddr . tcp dport @passes_v4 accept
+\t\tfib daddr type unicast ip6 daddr . tcp dport @passes_v6 accept
+\t\tip daddr @barred_v4 goto refused
+\t\tip6 daddr @barred_v6 goto refused
+\t\tfib daddr type { broadcast, anycast, multicast } goto refused
+\t\tip daddr @inside_v4 accept
+\t\tip6 daddr @inside_v6 accept
+\t\tgoto refused
+\t}
+
+\tchain refused {
+\t\tct state new log group 19526 snaplen 128 queue-threshold 1
+\t\treject
+\t}
+
+\tchain resolving {
+\t\ttype nat hook output priority mangle - 10; policy accept;
+\t\tmeta mark != 0x00004c46 ip daddr 127.0.0.11 udp dport 53 redirect to :53530
+\t\tmeta mark != 0x00004c46 ip daddr 127.0.0.11 tcp dport 53 redirect to :53530
+\t}
+
+\tchain carrying {
+\t\ttype nat hook output priority mangle - 10; policy accept;
+\t\tip daddr 0.250.250.254 tcp dport 443 dnat ip to 0.250.250.254:41234
+\t}
+}";
+
+/// A fence reporting its refusals is in force only while the kernel lists every set, rule
+/// and chain of that ruleset: the let-through, the log and the carrying chain among them.
+#[test]
+fn a_table_reporting_its_refusals_is_in_force_only_with_its_own_rules() {
+    let held = Fake::answering(vec![Ok(ran(true, REPORTED, ""))]);
+    assert_eq!(holding(&held, TABLE, Held::Reported), Ok(()));
+    for missing in [
+        "set passes_v4",
+        "fib daddr type unicast ip6 daddr . tcp dport @passes_v6 accept",
+        "ip daddr @barred_v4 goto refused",
+        "chain refused",
+        "ct state new log group 19526",
+        "chain carrying",
+        "udp dport 53 redirect to :53530",
+    ] {
+        let without = REPORTED.replace(missing, "");
+        let held = Fake::answering(vec![Ok(ran(true, &without, ""))]);
+        assert!(
+            holding(&held, TABLE, Held::Reported).is_err_and(|why| why.contains(missing)),
+            "a table without {missing} is in force"
+        );
+    }
+    let inside = Fake::answering(vec![Ok(ran(true, REPORTED, ""))]);
+    assert!(holding(&inside, TABLE, Held::Inside).is_err());
+}
+
+/// The reported probe binds a listener first, then installs the ruleset reporting its
+/// refusals, with a let-through passing one port and carrying another, under the probe's
+/// own table, reads it back and takes it away again.
+#[test]
+fn the_reported_probe_listens_installs_the_reporting_rules_and_takes_them_away() {
+    let nft = Fake::answering(vec![
+        Ok(ran(true, "", "")),
+        Ok(ran(true, REPORTED, "")),
+        Ok(ran(true, "", "")),
+    ]);
+    assert_eq!(probed_reported(&nft, &|| Ok(())), Ok(()));
+    let asked = nft.asked.borrow();
+    let installed = asked
+        .first()
+        .map(|(_, input)| input.clone())
+        .unwrap_or_default();
+    assert!(
+        installed.starts_with(&format!("table inet {PROBE}\n")),
+        "{installed}"
+    );
+    assert!(installed.contains("10.0.1.1 . 1"), "{installed}");
+    assert!(installed.contains("fd00::1 . 3"), "{installed}");
+    assert!(
+        installed.contains("ip6 daddr fd00::1 tcp dport 2 dnat ip6 to [fd00::1]:3"),
+        "{installed}"
+    );
+    assert!(installed.contains("log group 19526"), "{installed}");
+    assert_eq!(
+        asked.get(2).map(|(args, _)| args.join(" ")),
+        Some(format!("delete table inet {PROBE}"))
+    );
+}
+
+/// A namespace where the refusal log cannot listen, or that cannot hold the reporting
+/// rules, cannot hold a fence reporting its refusals, and says why, installing nothing
+/// where it cannot listen.
+#[test]
+fn a_namespace_that_cannot_report_its_refusals_says_why() {
+    let untouched = Fake::answering(vec![]);
+    assert_eq!(
+        probed_reported(&untouched, &|| Err(
+            "the refusal log cannot listen: no".to_owned()
+        )),
+        Err("the refusal log cannot listen: no".to_owned())
+    );
+    assert!(untouched.asked.borrow().is_empty());
+    let refused = Fake::answering(vec![Ok(ran(
+        false,
+        "",
+        "Error: No such file or directory\n",
+    ))]);
+    assert_eq!(
+        probed_reported(&refused, &|| Ok(())),
+        Err("nft refused the ruleset: Error: No such file or directory".to_owned())
+    );
 }

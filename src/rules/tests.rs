@@ -1,6 +1,62 @@
 use std::net::IpAddr;
 
 use super::{host_addresses, networks, ruleset, within, Network, PROBE, TABLE};
+use crate::passes::Pass;
+
+/// The ruleset `fence stack` held a service inside the stack's networks to before it could
+/// report its refusals, for two networks and two host addresses, byte for byte.
+const INSIDE: &str = concat!(
+    "table inet lemonfiber_fence\n",
+    "delete table inet lemonfiber_fence\n",
+    "table inet lemonfiber_fence {\n",
+    "\tset inside_v4 {\n",
+    "\t\ttype ipv4_addr\n",
+    "\t\tflags interval\n",
+    "\t\tauto-merge\n",
+    "\t\telements = { 172.20.0.0/16 }\n",
+    "\t}\n",
+    "\tset inside_v6 {\n",
+    "\t\ttype ipv6_addr\n",
+    "\t\tflags interval\n",
+    "\t\tauto-merge\n",
+    "\t\telements = { fd00:1::/64 }\n",
+    "\t}\n",
+    "\tset barred_v4 {\n",
+    "\t\ttype ipv4_addr\n",
+    "\t\tflags interval\n",
+    "\t\tauto-merge\n",
+    "\t\telements = { 172.20.0.0, 172.20.0.1, 172.20.255.255, 192.168.1.20 }\n",
+    "\t}\n",
+    "\tset barred_v6 {\n",
+    "\t\ttype ipv6_addr\n",
+    "\t\tflags interval\n",
+    "\t\tauto-merge\n",
+    "\t\telements = { 2001:db8::7, fd00:1::, fd00:1::1 }\n",
+    "\t}\n",
+    "\tchain output {\n",
+    "\t\ttype filter hook output priority filter; policy accept;\n",
+    "\t\tmeta mark 0x4c46 ct mark set meta mark\n",
+    "\t\tip daddr 127.0.0.11 ct direction original meta mark != 0x4c46 reject\n",
+    "\t\tip daddr 127.0.0.11 ct direction original ct mark != 0x4c46 reject\n",
+    "\t\tct state established,related accept\n",
+    "\t\toif \"lo\" ip daddr != 127.0.0.11 accept\n",
+    "\t\toif \"lo\" meta nfproto ipv6 accept\n",
+    "\t\tmeta mark 0x4c46 ct mark 0x4c46 ip daddr 127.0.0.11 meta l4proto { tcp, udp } ct original proto-dst 53 accept\n",
+    "\t\tip daddr @barred_v4 reject\n",
+    "\t\tip6 daddr @barred_v6 reject\n",
+    "\t\tip6 daddr { fe80::/10, ff02::1:ff00:0/104 } icmpv6 type { 135, 136 } ip6 hoplimit 255 accept\n",
+    "\t\tfib daddr type { broadcast, multicast, anycast } reject\n",
+    "\t\tip daddr @inside_v4 accept\n",
+    "\t\tip6 daddr @inside_v6 accept\n",
+    "\t\treject\n",
+    "\t}\n",
+    "\tchain resolving {\n",
+    "\t\ttype nat hook output priority -160; policy accept;\n",
+    "\t\tmeta mark != 0x4c46 ip daddr 127.0.0.11 udp dport 53 redirect to :53530\n",
+    "\t\tmeta mark != 0x4c46 ip daddr 127.0.0.11 tcp dport 53 redirect to :53530\n",
+    "\t}\n",
+    "}\n",
+);
 
 fn addresses(said: &[&str]) -> Vec<IpAddr> {
     said.iter().filter_map(|one| one.parse().ok()).collect()
@@ -227,6 +283,7 @@ fn inside_the_stack_only_the_subnets_pass_and_gateways_and_the_host_are_refused_
             network("fd00:1::", 64, "fd00:1::1"),
         ],
         &addresses(&["192.168.1.20", "2001:db8::7"]),
+        None,
     );
     assert!(rules.contains("elements = { 172.20.0.0/16 }"), "{rules}");
     assert!(rules.contains("elements = { fd00:1::/64 }"), "{rules}");
@@ -259,7 +316,7 @@ fn inside_the_stack_only_the_subnets_pass_and_gateways_and_the_host_are_refused_
 /// a neighbour on its own link is still found over IPv6.
 #[test]
 fn inside_the_stack_the_loopback_and_neighbour_discovery_pass() {
-    let rules = within(TABLE, &[network("172.20.0.0", 16, "172.20.0.1")], &[]);
+    let rules = within(TABLE, &[network("172.20.0.0", 16, "172.20.0.1")], &[], None);
     let last = rules.find("\t\treject\n\t}");
     let loopback = rules.find("\toif \"lo\" ip daddr != 127.0.0.11 accept");
     let neighbours = rules.find("icmpv6 type { 135, 136 }");
@@ -271,7 +328,7 @@ fn inside_the_stack_the_loopback_and_neighbour_discovery_pass() {
 /// limit no router has lowered, so it is never a way off the namespace's own link.
 #[test]
 fn inside_the_stack_neighbour_discovery_never_leaves_the_link() {
-    let rules = within(TABLE, &[network("fd00:1::", 64, "fd00:1::1")], &[]);
+    let rules = within(TABLE, &[network("fd00:1::", 64, "fd00:1::1")], &[], None);
     let passing: Vec<&str> = rules
         .lines()
         .filter(|line| line.contains("icmpv6"))
@@ -301,6 +358,7 @@ fn inside_the_stack_each_networks_own_and_broadcast_addresses_are_refused() {
             network("fd00:3::", 127, "fd00:3::1"),
         ],
         &[],
+        None,
     );
     assert!(
         rules.contains("elements = { 10.4.0.0, 10.4.0.1, 10.4.0.255, 10.5.0.1 }"),
@@ -316,7 +374,7 @@ fn inside_the_stack_each_networks_own_and_broadcast_addresses_are_refused() {
 /// subnet passes, after neighbour discovery on the link, which multicast carries.
 #[test]
 fn inside_the_stack_broadcast_multicast_and_anycast_are_refused_before_the_subnets() {
-    let rules = within(TABLE, &[network("172.20.0.0", 16, "172.20.0.1")], &[]);
+    let rules = within(TABLE, &[network("172.20.0.0", 16, "172.20.0.1")], &[], None);
     let neighbours = rules.find("icmpv6 type { 135, 136 }");
     let shared = rules.find("\t\tfib daddr type { broadcast, multicast, anycast } reject\n");
     let barred = rules.find("ip6 daddr @barred_v6 reject");
@@ -330,7 +388,7 @@ fn inside_the_stack_broadcast_multicast_and_anycast_are_refused_before_the_subne
 /// rather than an empty list of elements, which it does not.
 #[test]
 fn a_family_with_no_network_declares_its_sets_without_elements() {
-    let rules = within(TABLE, &[network("172.20.0.0", 16, "172.20.0.1")], &[]);
+    let rules = within(TABLE, &[network("172.20.0.0", 16, "172.20.0.1")], &[], None);
     assert!(!rules.contains("elements = {  }"), "{rules}");
     assert!(
         rules.contains(
@@ -349,7 +407,7 @@ fn a_family_with_no_network_declares_its_sets_without_elements() {
 /// the port each question was asked on rather than the one the engine moved it to.
 #[test]
 fn inside_the_stack_every_question_but_the_fences_own_goes_to_the_fences_answer() {
-    let rules = within(TABLE, &[network("172.20.0.0", 16, "172.20.0.1")], &[]);
+    let rules = within(TABLE, &[network("172.20.0.0", 16, "172.20.0.1")], &[], None);
     assert!(
         rules.contains(
             "\tchain resolving {\n\t\ttype nat hook output priority -160; policy accept;\n\
@@ -396,7 +454,7 @@ fn inside_the_stack_every_question_but_the_fences_own_goes_to_the_fences_answer(
 /// carry its mark on their connection too.
 #[test]
 fn inside_the_stack_an_unmarked_packet_to_the_resolver_is_refused_before_open_flows_pass() {
-    let rules = within(TABLE, &[network("172.20.0.0", 16, "172.20.0.1")], &[]);
+    let rules = within(TABLE, &[network("172.20.0.0", 16, "172.20.0.1")], &[], None);
     let copied = rules.find("\t\tmeta mark 0x4c46 ct mark set meta mark\n");
     let unmarked =
         rules.find("\t\tip daddr 127.0.0.11 ct direction original meta mark != 0x4c46 reject\n");
@@ -407,6 +465,111 @@ fn inside_the_stack_an_unmarked_packet_to_the_resolver_is_refused_before_open_fl
     assert!(unmarked.is_some() && unmarked < unmarked_flow, "{rules}");
     assert!(
         unmarked_flow.is_some() && unmarked_flow < answered,
+        "{rules}"
+    );
+}
+
+fn two_networks() -> [Network; 2] {
+    [
+        network("172.20.0.0", 16, "172.20.0.1"),
+        network("fd00:1::", 64, "fd00:1::1"),
+    ]
+}
+
+fn pass(address: &str, asked: u16, answered: u16) -> Pass {
+    Pass {
+        address: address.parse().unwrap_or(IpAddr::from([0, 0, 0, 0])),
+        asked,
+        answered,
+    }
+}
+
+/// A fence that does not report its refusals holds the namespace to the very ruleset it
+/// held before it could, byte for byte.
+#[test]
+fn inside_the_stack_without_reporting_the_ruleset_is_unchanged_byte_for_byte() {
+    let hosts = addresses(&["192.168.1.20", "2001:db8::7"]);
+    assert_eq!(within(TABLE, &two_networks(), &hosts, None), INSIDE);
+}
+
+/// Reporting changes nothing but this: every refusal goes through the chain logging it,
+/// the let-through's sets and its rules are added, and a carried port is sent on first.
+#[test]
+fn reporting_adds_the_let_through_and_the_log_and_changes_nothing_else() {
+    let hosts = addresses(&["192.168.1.20", "2001:db8::7"]);
+    let passes = [
+        pass("172.17.0.1", 8080, 8080),
+        pass("0.250.250.254", 443, 41235),
+        pass("fd00::7", 443, 41236),
+    ];
+    let rules = within(TABLE, &two_networks(), &hosts, Some(&passes));
+    let sets = "\tset passes_v4 {\n\
+                \t\ttype ipv4_addr . inet_service\n\
+                \t\telements = { 172.17.0.1 . 8080, 0.250.250.254 . 41235 }\n\
+                \t}\n\
+                \tset passes_v6 {\n\
+                \t\ttype ipv6_addr . inet_service\n\
+                \t\telements = { fd00::7 . 41236 }\n\
+                \t}\n";
+    let passing = "\t\tfib daddr type unicast ip daddr . tcp dport @passes_v4 accept\n\
+                   \t\tfib daddr type unicast ip6 daddr . tcp dport @passes_v6 accept\n";
+    let chains = "\tchain refused {\n\
+                  \t\tct state new log group 19526 snaplen 128 queue-threshold 1\n\
+                  \t\treject\n\
+                  \t}\n\
+                  \tchain carrying {\n\
+                  \t\ttype nat hook output priority -160; policy accept;\n\
+                  \t\tip daddr 0.250.250.254 tcp dport 443 dnat ip to 0.250.250.254:41235\n\
+                  \t\tip6 daddr fd00::7 tcp dport 443 dnat ip6 to [fd00::7]:41236\n\
+                  \t}\n";
+    for added in [sets, passing, chains] {
+        assert!(rules.contains(added), "{added}\n{rules}");
+    }
+    let unreported = rules
+        .replace(sets, "")
+        .replace(passing, "")
+        .replace(chains, "")
+        .replace("goto refused", "reject");
+    assert_eq!(unreported, INSIDE);
+    assert!(!rules.contains("8080 dnat"), "{rules}");
+}
+
+/// The let-through passes ahead of every address refused, so it reaches the host's gateway,
+/// but only where the namespace's routes class its address as one host, and only after the
+/// resolver's own rules; nothing but the log chain refuses.
+#[test]
+fn the_let_through_passes_one_host_ahead_of_every_refusal_and_after_the_resolver() {
+    let rules = within(
+        TABLE,
+        &two_networks(),
+        &[],
+        Some(&[pass("172.17.0.1", 8080, 8080)]),
+    );
+    let resolver = rules.find("ct original proto-dst 53 accept");
+    let passes = rules.find("fib daddr type unicast ip daddr . tcp dport @passes_v4 accept");
+    let barred = rules.find("ip daddr @barred_v4 goto refused");
+    assert!(
+        resolver.is_some() && resolver < passes && passes < barred,
+        "{rules}"
+    );
+    let output = rules.split("\tchain refused").next().unwrap_or_default();
+    assert!(!output.contains(" reject"), "{rules}");
+    assert!(!output.contains("\treject"), "{rules}");
+}
+
+/// Reporting with no let-through holds its sets and the carrying chain empty, so the
+/// health check reads one shape.
+#[test]
+fn reporting_without_a_let_through_holds_its_sets_empty() {
+    let rules = within(TABLE, &two_networks(), &[], Some(&[]));
+    assert!(
+        rules.contains("\tset passes_v4 {\n\t\ttype ipv4_addr . inet_service\n\t}\n"),
+        "{rules}"
+    );
+    assert!(
+        rules.contains(
+            "\tchain carrying {\n\t\ttype nat hook output priority -160; policy accept;\n\t}\n"
+        ),
         "{rules}"
     );
 }

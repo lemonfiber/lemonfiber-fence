@@ -5,12 +5,16 @@
 //! as the namespace is wanted. Run as `fence stack`, it does the same with the rules
 //! passing only what is inside the stack's networks, read from the subnets and gateways
 //! it is handed beside the host's addresses, and then answers the namespace's DNS
-//! questions itself, passing on only those for the stack's names it is handed. It exits where any of that fails, so the
+//! questions itself, passing on only those for the stack's names it is handed; asked to
+//! report its refusals, it also holds the let-through it is handed and writes a line for
+//! each question and connection it refuses. It exits where any of that fails, so the
 //! service written behind it never starts in a namespace the rules do not hold. Run as
-//! `fence health`, it asks the kernel whether either ruleset is still in force whole. Run
-//! as `fence nftables`, it puts the rules refusing every private address in place under a
-//! table of its own, reads them back and takes them away again, and prints
-//! `held` where all of that succeeded and why not where it did not. Run as `fence
+//! `fence health`, it asks the kernel whether any of its rulesets is still in force whole.
+//! Run as `fence nftables`, it puts the rules refusing every private address in place
+//! under a table of its own, reads them back and takes them away again, and prints `held`
+//! where all of that succeeded and why not where it did not; as `fence nftables reported`,
+//! it does the same with the rules holding a service inside the stack and reporting its
+//! refusals, listening for them first. Run as `fence
 //! addresses`, it prints the addresses of the host whose network it is on and installs
 //! nothing. Run as `fence render-group`, it prints the id of the group owning the host's
 //! render devices, or nothing where there are none, and installs nothing. Run as `fence
@@ -21,6 +25,8 @@ mod addresses;
 mod applying;
 mod ask;
 mod names;
+mod passes;
+mod refusals;
 mod render_group;
 mod resolving;
 mod rules;
@@ -31,21 +37,24 @@ fn main() -> ExitCode {
     match std::env::args().nth(1).as_deref() {
         None => fence(),
         Some("stack") => held_inside(),
-        Some("health") => match applying::holding_either(&applying::NFT, rules::TABLE) {
+        Some("health") => match applying::holding_any(&applying::NFT, rules::TABLE) {
             Ok(()) => ExitCode::SUCCESS,
             Err(why) => {
                 eprintln!("fence: {why}");
                 ExitCode::FAILURE
             }
         },
-        Some("nftables") => match applying::probed(&applying::NFT) {
-            Ok(()) => {
-                println!("{}", applying::HELD);
-                ExitCode::SUCCESS
-            }
-            Err(why) => {
-                println!("{why}");
-                ExitCode::FAILURE
+        Some("nftables") => match std::env::args().nth(2).as_deref() {
+            None => probe(applying::probed(&applying::NFT)),
+            Some(PROBED_REPORTING) => probe(applying::probed_reported(&applying::NFT, &|| {
+                refusals::listening().map(drop)
+            })),
+            Some(other) => {
+                eprintln!(
+                    "fence: {other:?} is not a ruleset to probe; run `nftables` alone or with \
+                     `{PROBED_REPORTING}`"
+                );
+                ExitCode::from(2)
             }
         },
         Some("addresses") => match addresses::asked(&|path| std::fs::read_to_string(path), &|| {
@@ -107,6 +116,25 @@ fn main() -> ExitCode {
     }
 }
 
+/// The ruleset `fence nftables` probes where it is named, beside the one refusing every
+/// private address: the one holding a service inside the stack and reporting its refusals.
+const PROBED_REPORTING: &str = "reported";
+
+/// Say whether the namespace held the probed rules: `held` and success where it did, why
+/// not and failure where it did not.
+fn probe(probed: Result<(), String>) -> ExitCode {
+    match probed {
+        Ok(()) => {
+            println!("{}", applying::HELD);
+            ExitCode::SUCCESS
+        }
+        Err(why) => {
+            println!("{why}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// Put the rules refusing every private address in place, then hold the namespace.
 fn fence() -> ExitCode {
     match handed(rules::HOST_ADDRESSES).and_then(|said| rules::host_addresses(said.as_deref())) {
@@ -120,33 +148,75 @@ fn fence() -> ExitCode {
 }
 
 /// Put the rules passing only what is inside the stack's networks in place, then hold the
-/// namespace.
+/// namespace. Where it is asked to report its refusals, it listens for them before the
+/// rules go in, holds the let-through it is handed, and ends where the log stops.
 fn held_inside() -> ExitCode {
     let hosts =
         handed(rules::HOST_ADDRESSES).and_then(|said| rules::host_addresses(said.as_deref()));
     let networks = handed(rules::NETWORKS).and_then(|said| rules::networks(said.as_deref()));
     let names = handed(names::NAMES).and_then(|said| names::names(said.as_deref()));
-    match hosts.and_then(|hosts| Ok((hosts, networks?, names?))) {
-        Ok((hosts, networks, names)) => {
-            if let Err(why) = applying::applied(
-                &applying::NFT,
-                rules::TABLE,
-                &rules::within(rules::TABLE, &networks, &hosts),
-                applying::Held::Inside,
-            ) {
-                eprintln!("fence: {why}");
-                return ExitCode::FAILURE;
-            }
-            eprintln!(
-                "fence: the namespace reaches nothing outside the stack's networks, and \
-                 resolves only the stack's names"
-            );
-            let Err(why) = resolving::answering(resolving::ANSWERING, names);
-            eprintln!("fence: cannot answer on {}: {why}", resolving::ANSWERING);
-            ExitCode::FAILURE
+    let reported = handed(refusals::REPORTED).and_then(|said| refusals::reported(said.as_deref()));
+    let through = handed(passes::PASSES).and_then(|said| {
+        passes::passes(said.as_deref(), &|| {
+            std::fs::read_to_string(passes::HOSTS)
+                .map_err(|why| format!("{} cannot be read: {why}", passes::HOSTS))
+        })
+    });
+    let settled = hosts.and_then(|hosts| {
+        let reported = reported?;
+        Ok((hosts, networks?, names?, passes::held(reported, through?)?))
+    });
+    let (hosts, networks, names, through) = match settled {
+        Ok(settled) => settled,
+        Err(why) => return refused(&why),
+    };
+    let listener = match through.as_ref().map(|_| refusals::listening()).transpose() {
+        Ok(listener) => listener,
+        Err(why) => {
+            eprintln!("fence: {why}");
+            return ExitCode::FAILURE;
         }
-        Err(why) => refused(&why),
+    };
+    let (held, said) = if through.is_some() {
+        (
+            applying::Held::Reported,
+            "fence: the namespace reaches nothing outside the stack's networks but its \
+             let-through, resolves only the stack's names, and reports what it refuses",
+        )
+    } else {
+        (
+            applying::Held::Inside,
+            "fence: the namespace reaches nothing outside the stack's networks, and \
+             resolves only the stack's names",
+        )
+    };
+    let passes = through.as_ref().map(|through| through.passes.as_slice());
+    if let Err(why) = applying::applied(
+        &applying::NFT,
+        rules::TABLE,
+        &rules::within(rules::TABLE, &networks, &hosts, passes),
+        held,
+    ) {
+        eprintln!("fence: {why}");
+        return ExitCode::FAILURE;
     }
+    if let Some(listener) = listener {
+        std::thread::spawn(move || {
+            let why = refusals::reporting(&mut &listener, &mut resolving::written);
+            eprintln!("fence: {why}");
+            std::process::exit(1);
+        });
+    }
+    eprintln!("{said}");
+    let report = through.map(|through| {
+        std::sync::Arc::new(resolving::Reporting {
+            write: resolving::written,
+            unreported: through.names,
+        })
+    });
+    let Err(why) = resolving::answering(resolving::ANSWERING, names, &report);
+    eprintln!("fence: cannot answer on {}: {why}", resolving::ANSWERING);
+    ExitCode::FAILURE
 }
 
 /// What the setting `name` holds, where it is set.
