@@ -172,12 +172,8 @@ fn streamed(
     stream.set_read_timeout(Some(WITHIN)).ok()?;
     loop {
         let asked = framed(&mut stream)?;
-        let answer = answered(
-            &asked,
-            names,
-            &|query| passed_stream(query, upstream),
-            report,
-        )?;
+        let pass = |query: &[u8]| passed_stream(query, upstream);
+        let answer = answered(&asked, names, &pass, report)?;
         write_framed(&mut stream, &answer).ok()?;
     }
 }

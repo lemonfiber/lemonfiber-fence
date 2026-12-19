@@ -5,7 +5,9 @@ use super::{held, passes, reachable, LetThrough, Pass, REACHED_V4, REACHED_V6};
 
 /// A hosts file as the engine writes one, with the recorder's stand-ins at the host's
 /// gateway.
-const HOSTS: &str = "127.0.0.1\tlocalhost
+const HOSTS: &str = "# written by the engine
+
+127.0.0.1\tlocalhost
 ::1\tlocalhost ip6-localhost ip6-loopback
 fe00::\tip6-localnet
 ff02::1\tip6-allnodes
