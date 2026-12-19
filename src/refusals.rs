@@ -172,11 +172,12 @@ impl Refusal {
 ///
 /// Why it is not: the socket cannot be opened, or the kernel refused to bind it.
 pub fn listening() -> Result<Socket, String> {
-    let socket = listened(Socket::new(
+    let opened = Socket::new(
         Domain::from(NETLINK),
         Type::RAW,
         Some(Protocol::from(NETFILTER)),
-    ))?;
+    );
+    let socket = listened(opened)?;
     listened(socket.set_recv_buffer_size(BUFFERED))?;
     listened(socket.send(&binding(GROUP)))?;
     let mut answer = vec![0; LARGEST];
