@@ -8,7 +8,8 @@
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 
-use crate::rules::{ruleset, PROBE};
+use crate::passes::Pass;
+use crate::rules::{ruleset, within, Network, PROBE};
 
 /// What running `nft` came to: whether it succeeded, and what it printed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +79,9 @@ pub enum Held {
     Refusing,
     /// Nothing passed but what is inside the stack's networks.
     Inside,
+    /// Nothing passed but what is inside the stack's networks and the let-through, each
+    /// refusal reported.
+    Reported,
 }
 
 impl Held {
@@ -104,6 +108,27 @@ impl Held {
                 "chain resolving",
                 "udp dport 53 redirect to :53530",
                 "tcp dport 53 redirect to :53530",
+            ],
+            Self::Reported => &[
+                "set inside_v4",
+                "set inside_v6",
+                "set barred_v4",
+                "set barred_v6",
+                "set passes_v4",
+                "set passes_v6",
+                "chain output",
+                "fib daddr type unicast ip daddr . tcp dport @passes_v4 accept",
+                "fib daddr type unicast ip6 daddr . tcp dport @passes_v6 accept",
+                "ip daddr @barred_v4 goto refused",
+                "ip6 daddr @barred_v6 goto refused",
+                "ip daddr @inside_v4 accept",
+                "ip6 daddr @inside_v6 accept",
+                "chain resolving",
+                "udp dport 53 redirect to :53530",
+                "tcp dport 53 redirect to :53530",
+                "chain refused",
+                "ct state new log group 19526",
+                "chain carrying",
             ],
         }
     }
@@ -132,6 +157,56 @@ pub fn applied(nft: &dyn Nft, table: &str, rules: &str, held: Held) -> Result<()
 /// what it accepted, or the table could not be taken away again.
 pub fn probed(nft: &dyn Nft) -> Result<(), String> {
     applied(nft, PROBE, &ruleset(PROBE, &[]), Held::Refusing)?;
+    taken_away(nft)
+}
+
+/// A network the reported probe's ruleset holds its namespace inside.
+const PROBED_NETWORK: Network = Network {
+    address: std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 0)),
+    prefix: 24,
+    gateway: std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1)),
+};
+
+/// The let-through the reported probe's ruleset holds: one address passed on one port,
+/// and on another carried to a third.
+const PROBED_PASSES: [Pass; 2] = [
+    Pass {
+        address: std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 1, 1)),
+        asked: 1,
+        answered: 1,
+    },
+    Pass {
+        address: std::net::IpAddr::V6(std::net::Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1)),
+        asked: 2,
+        answered: 3,
+    },
+];
+
+/// Whether the namespace this runs in can hold the rules of a fence holding its service
+/// inside the stack and reporting its refusals: `listen` binds a listener to the refusal
+/// log, then that ruleset, with a let-through passing one port and carrying another, is put
+/// in place under [`PROBE`], read back, and taken away again.
+///
+/// # Errors
+///
+/// Why it cannot: the listener cannot be bound, `nft` could not run, refused the ruleset,
+/// the kernel does not list what it accepted, or the table could not be taken away again.
+pub fn probed_reported(
+    nft: &dyn Nft,
+    listen: &dyn Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    listen()?;
+    let rules = within(PROBE, &[PROBED_NETWORK], &[], Some(&PROBED_PASSES));
+    applied(nft, PROBE, &rules, Held::Reported)?;
+    taken_away(nft)
+}
+
+/// Take the probe's table away again.
+///
+/// # Errors
+///
+/// Why it could not be.
+fn taken_away(nft: &dyn Nft) -> Result<(), String> {
     let ran = nft.run(&["delete", "table", "inet", PROBE], "")?;
     if !ran.succeeded {
         return Err(format!(
@@ -156,21 +231,23 @@ pub fn holding(nft: &dyn Nft, table: &str, held: Held) -> Result<(), String> {
     }
 }
 
-/// Whether `table` is in force as either ruleset holds it, read from the kernel once.
+/// Whether `table` is in force as any of the rulesets holds it, read from the kernel once.
 ///
 /// # Errors
 ///
-/// Why it is not: `nft` could not run, the table is missing, or it holds neither ruleset
-/// whole, naming what each lacks.
-pub fn holding_either(nft: &dyn Nft, table: &str) -> Result<(), String> {
+/// Why it is not: `nft` could not run, the table is missing, or it holds no ruleset whole,
+/// naming what each lacks.
+pub fn holding_any(nft: &dyn Nft, table: &str) -> Result<(), String> {
     let listing = listed(nft, table)?;
     match (
         lacking(&listing, Held::Refusing),
         lacking(&listing, Held::Inside),
+        lacking(&listing, Held::Reported),
     ) {
-        (Some(refusing), Some(inside)) => Err(format!(
-            "the table {table} holds neither ruleset whole: it lacks {refusing} to refuse \
-             every private address, and {inside} to hold its service inside the stack"
+        (Some(refusing), Some(inside), Some(reported)) => Err(format!(
+            "the table {table} holds no ruleset whole: it lacks {refusing} to refuse every \
+             private address, {inside} to hold its service inside the stack, and {reported} \
+             to report what it refuses there"
         )),
         _ => Ok(()),
     }

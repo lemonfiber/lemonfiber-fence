@@ -55,10 +55,35 @@ const DRAWS: usize = 8;
 pub enum Verdict {
     /// Passed on to the engine's resolver.
     Passed(Passed),
-    /// Answered with this message, refused or failed, and never passed on.
-    Refused(Vec<u8>),
+    /// Answered with this message, refused or failed, and never passed on, and what the
+    /// question asked for.
+    Refused(Vec<u8>, Asked),
     /// Not a question at all, and answered with nothing.
     Dropped,
+}
+
+/// What a question the fence refused asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Asked {
+    /// A name it was handed, of a type it does not pass on, or one it could not pass on.
+    Handed,
+    /// A name it was not handed, lowercase.
+    Unhanded(String),
+    /// Nothing that could be read.
+    Unreadable,
+}
+
+impl Asked {
+    /// The line the refusal log writes for it, where it writes one: for a name the fence
+    /// was not handed, and for a question that could not be read.
+    #[must_use]
+    pub fn reported(&self) -> Option<String> {
+        match self {
+            Self::Handed => None,
+            Self::Unhanded(name) => Some(crate::refusals::question(Some(name))),
+            Self::Unreadable => Some(crate::refusals::question(None)),
+        }
+    }
 }
 
 /// A question passed on, and what its answer is matched against and given back under.
@@ -143,15 +168,17 @@ pub fn judged(
         None
     };
     let Some((name, asked)) = asked else {
-        return Verdict::Refused(refusal(header, &[], REFUSED));
+        return Verdict::Refused(refusal(header, &[], REFUSED), Asked::Unreadable);
     };
     let typed = asked
         .get(asked.len().saturating_sub(TYPED)..)
         .unwrap_or_default();
-    let entry = names.get(&name);
-    let Some(entry) = entry.filter(|_| ASKED.iter().any(|one| one.as_slice() == typed)) else {
-        return Verdict::Refused(refusal(header, asked, REFUSED));
+    let Some(entry) = names.get(&name) else {
+        return Verdict::Refused(refusal(header, asked, REFUSED), Asked::Unhanded(name));
     };
+    if !ASKED.iter().any(|one| one.as_slice() == typed) {
+        return Verdict::Refused(refusal(header, asked, REFUSED), Asked::Handed);
+    }
     let under = [
         header.first().copied().unwrap_or_default(),
         header.get(1).copied().unwrap_or_default(),
@@ -162,7 +189,7 @@ pub fn judged(
         .map_while(std::convert::identity)
         .find(|id| *id != unlike);
     let Some(id) = id else {
-        return Verdict::Refused(refusal(header, asked, FAILED));
+        return Verdict::Refused(refusal(header, asked, FAILED), Asked::Handed);
     };
     Verdict::Passed(Passed {
         query: rebuilt(id, flags & RECURSION, entry, typed),

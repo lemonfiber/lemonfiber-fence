@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use super::{judged, names, Passed, Verdict};
+use super::{judged, names, Asked, Passed, Verdict};
 
 /// The id every query passed on is drawn as in these tests, unlike any the tests ask under.
 const DRAWN: u16 = 0x5a5a;
@@ -41,14 +41,14 @@ fn judging(message: &[u8]) -> Verdict {
 fn passed(verdict: Verdict) -> Option<Passed> {
     match verdict {
         Verdict::Passed(passed) => Some(passed),
-        Verdict::Refused(_) | Verdict::Dropped => None,
+        Verdict::Refused(..) | Verdict::Dropped => None,
     }
 }
 
 /// The refusal `verdict` answers with, or nothing where it passes or drops the question.
 fn refusal(verdict: Verdict) -> Option<Vec<u8>> {
     match verdict {
-        Verdict::Refused(answer) => Some(answer),
+        Verdict::Refused(answer, _) => Some(answer),
         Verdict::Passed(_) | Verdict::Dropped => None,
     }
 }
@@ -240,4 +240,47 @@ fn only_the_question_read_is_passed_on_whatever_rides_beside_it() {
         let passing = passed(judging(&asked));
         assert_eq!(passing.map(|one| one.query), Some(forwarded("sonarr")));
     }
+}
+
+/// What the refused question asked for, as the refusal log reads it.
+fn asked_for(verdict: Verdict) -> Option<Asked> {
+    match verdict {
+        Verdict::Refused(_, asked) => Some(asked),
+        Verdict::Passed(_) | Verdict::Dropped => None,
+    }
+}
+
+/// A question refused for a name the fence was not handed is reported by that name, one
+/// that cannot be read as unreadable, and one for a handed name, of a type not passed on
+/// or not passed on at all, is not reported: it asked for nothing outside the stack.
+#[test]
+fn a_refused_question_says_what_it_asked_for() {
+    let outside = asked_for(judging(&asking("API.Radarr.Video")));
+    assert_eq!(
+        outside,
+        Some(Asked::Unhanded("api.radarr.video".to_owned()))
+    );
+    assert_eq!(
+        outside.and_then(|asked| asked.reported()),
+        Some("fence: refused question api.radarr.video".to_owned())
+    );
+    let mut root = asking("sonarr");
+    root.truncate(12);
+    root.extend_from_slice(&[0, 0, 1, 0, 1]);
+    assert_eq!(
+        asked_for(judging(&root)).and_then(|asked| asked.reported()),
+        Some("fence: refused question .".to_owned())
+    );
+    let two = altered(asking("sonarr"), 5, |_| 2);
+    let unreadable = asked_for(judging(&two));
+    assert_eq!(unreadable, Some(Asked::Unreadable));
+    assert_eq!(
+        unreadable.and_then(|asked| asked.reported()),
+        Some("fence: refused question ?".to_owned())
+    );
+    let typed = asked_for(judging(&query(0x1234, 0x01, "sonarr", [0, 65, 0, 1])));
+    assert_eq!(typed, Some(Asked::Handed));
+    assert_eq!(typed.and_then(|asked| asked.reported()), None);
+    let undrawn = asked_for(judged(&asking("sonarr"), &stack(), &mut || None));
+    assert_eq!(undrawn, Some(Asked::Handed));
 }

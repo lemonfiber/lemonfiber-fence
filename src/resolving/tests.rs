@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::{answered, framed, served, write_framed, Upstream};
+use super::{answered, framed, served, write_framed, Reporting, Upstream};
 
 static PASSED: AtomicUsize = AtomicUsize::new(0);
 
@@ -80,6 +80,7 @@ fn fence(upstream: SocketAddr) -> Option<(SocketAddr, SocketAddr)> {
                 mark: None,
             },
             names,
+            &None,
         )
     });
     Some(at)
@@ -114,19 +115,24 @@ fn asked_over_a_stream(fence: SocketAddr, question: &[u8]) -> Option<Vec<u8>> {
 fn an_outside_name_is_answered_refused_and_never_passed_on_and_a_stack_name_is() {
     let names = BTreeSet::from(["sonarr".to_owned()]);
     let before = PASSED.load(Ordering::SeqCst);
-    let refused = answered(&asking("exfil.example.net"), &names, &passing);
+    let refused = answered(&asking("exfil.example.net"), &names, &passing, None);
     assert_eq!(PASSED.load(Ordering::SeqCst), before);
     assert_eq!(refused.and_then(|answer| answer.get(3).copied()), Some(5));
-    let given = answered(&asking("SonArr"), &names, &passing);
+    let given = answered(&asking("SonArr"), &names, &passing, None);
     assert_eq!(PASSED.load(Ordering::SeqCst), before + 1);
     assert_eq!(given, Some(resolved(&asking("SonArr"))));
-    let unanswered = answered(&asking("sonarr"), &names, &|query| Some(query.to_vec()));
+    let unanswered = answered(
+        &asking("sonarr"),
+        &names,
+        &|query| Some(query.to_vec()),
+        None,
+    );
     assert_eq!(unanswered, None, "a query echoed back is no answer");
     let mut answer = asking("sonarr");
     if let Some(flags) = answer.get_mut(2) {
         *flags |= 0x80;
     }
-    assert_eq!(answered(&answer, &names, &passing), None);
+    assert_eq!(answered(&answer, &names, &passing, None), None);
 }
 
 #[test]
@@ -187,7 +193,7 @@ fn the_fence_answers_where_it_is_told_and_passes_on_only_to_the_engines_resolver
     let free = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).and_then(|socket| socket.local_addr());
     assert!(free.is_ok(), "no socket on this machine's loopback");
     let at = free.unwrap_or(LOOPBACK);
-    std::thread::spawn(move || super::answering(at, BTreeSet::from(["sonarr".to_owned()])));
+    std::thread::spawn(move || super::answering(at, BTreeSet::from(["sonarr".to_owned()]), &None));
     let refused = (0..50).find_map(|_| {
         asked_in_a_datagram_within(at, &asking("leak.example.net"), Duration::from_millis(100))
     });
@@ -199,6 +205,41 @@ fn the_fence_answers_where_it_is_told_and_passes_on_only_to_the_engines_resolver
         .as_ref()
         .ok()
         .and_then(|socket| socket.local_addr().ok());
-    let Err(refusal) = super::answering(held.unwrap_or(at), BTreeSet::new());
+    let Err(refusal) = super::answering(held.unwrap_or(at), BTreeSet::new(), &None);
     assert_eq!(refusal.kind(), std::io::ErrorKind::AddrInUse);
+}
+
+static REPORTED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn reported(line: &str) {
+    if let Ok(mut lines) = REPORTED.lock() {
+        lines.push(line.to_owned());
+    }
+}
+
+/// Reporting, a question refused for a name the fence was not handed is written as one
+/// line, and none is for a name of the let-through, which reaches nothing, or for a stack
+/// name asked for a type that is not passed on; not reporting, nothing is written.
+#[test]
+fn a_question_refused_for_a_name_outside_the_stack_and_the_let_through_is_reported() {
+    let names = BTreeSet::from(["sonarr".to_owned()]);
+    let report = Reporting {
+        write: reported,
+        unreported: BTreeSet::from(["download-client".to_owned()]),
+    };
+    let mut typed = asking("sonarr");
+    let at = typed.len() - 3;
+    if let Some(kind) = typed.get_mut(at) {
+        *kind = 65;
+    }
+    for question in [asking("leak.example.net"), asking("Download-Client"), typed] {
+        let refused = answered(&question, &names, &passing, Some(&report));
+        assert_eq!(refused.and_then(|answer| answer.get(3).copied()), Some(5));
+    }
+    let lines = REPORTED
+        .lock()
+        .map(|lines| lines.clone())
+        .unwrap_or_default();
+    assert_eq!(lines, ["fence: refused question leak.example.net"]);
+    super::written("fence: refused question written.example");
 }

@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use socket2::{Domain, Protocol, Socket, Type};
 
-use crate::names::{drawn, judged, Verdict};
+use crate::names::{drawn, judged, Asked, Verdict};
 
 /// The port on the namespace's loopback the fence answers on.
 pub const PORT: u16 = 53530;
@@ -33,6 +33,35 @@ const WITHIN: Duration = Duration::from_secs(5);
 /// The largest message the fence reads.
 const LARGEST: usize = 65_535;
 
+/// How a fence reporting its refusals reports a refused question.
+#[derive(Debug, Clone)]
+pub struct Reporting {
+    /// What writes each line.
+    pub write: fn(&str),
+    /// The names of the let-through, which the fence does not answer and whose refusal
+    /// reaches nothing, so it is not reported.
+    pub unreported: BTreeSet<String>,
+}
+
+impl Reporting {
+    /// Write the line the refusal log writes for a question refused that asked for
+    /// `refused`, where it writes one and it is not for a name of the let-through.
+    fn report(&self, refused: &Asked) {
+        let unreported = matches!(refused, Asked::Unhanded(name) if self.unreported.contains(name));
+        if let Some(line) = refused.reported().filter(|_| !unreported) {
+            (self.write)(&line);
+        }
+    }
+}
+
+/// How a refused question is reported, where the fence reports its refusals.
+pub type Report = Option<Arc<Reporting>>;
+
+/// Write `line` to standard error, as the refusal log does.
+pub fn written(line: &str) {
+    eprintln!("{line}");
+}
+
 /// Where questions are passed on to, and the mark the sockets passing them carry, where
 /// they carry one.
 #[derive(Debug, Clone, Copy)]
@@ -44,12 +73,17 @@ struct Upstream {
 }
 
 /// Answer the namespace's questions asked at `at` for as long as the fence runs, where
-/// `names` are the names a question may ask for.
+/// `names` are the names a question may ask for, writing each refusal the log reports
+/// through `report`.
 ///
 /// # Errors
 ///
 /// Where the fence cannot listen at `at`, or can no longer read a question there.
-pub fn answering(at: SocketAddr, names: BTreeSet<String>) -> std::io::Result<Infallible> {
+pub fn answering(
+    at: SocketAddr,
+    names: BTreeSet<String>,
+    report: &Report,
+) -> std::io::Result<Infallible> {
     let datagrams = UdpSocket::bind(at)?;
     let streams = TcpListener::bind(at)?;
     served(
@@ -60,11 +94,13 @@ pub fn answering(at: SocketAddr, names: BTreeSet<String>) -> std::io::Result<Inf
             mark: Some(MARK),
         },
         names,
+        report,
     )
 }
 
 /// Answer each question asked on `datagrams` and over `streams`, passing on to `upstream`
-/// those `names` allow, for as long as the sockets last.
+/// those `names` allow and writing each refusal the log reports through `report`, for as
+/// long as the sockets last.
 ///
 /// # Errors
 ///
@@ -74,13 +110,16 @@ fn served(
     streams: TcpListener,
     upstream: Upstream,
     names: BTreeSet<String>,
+    report: &Report,
 ) -> std::io::Result<Infallible> {
     let names = Arc::new(names);
     let held = Arc::clone(&names);
+    let streamed_report = report.clone();
     std::thread::spawn(move || {
         for stream in streams.incoming().flatten() {
             let names = Arc::clone(&held);
-            std::thread::spawn(move || streamed(stream, &names, upstream));
+            let report = streamed_report.clone();
+            std::thread::spawn(move || streamed(stream, &names, upstream, report.as_deref()));
         }
     });
     let datagrams = Arc::new(datagrams);
@@ -90,10 +129,10 @@ fn served(
         let asked = buffer.get(..length).unwrap_or_default().to_vec();
         let names = Arc::clone(&names);
         let datagrams = Arc::clone(&datagrams);
+        let report = report.clone();
         std::thread::spawn(move || {
-            if let Some(answer) =
-                answered(&asked, &names, &|query| passed_datagram(query, upstream))
-            {
+            let pass = |query: &[u8]| passed_datagram(query, upstream);
+            if let Some(answer) = answered(&asked, &names, &pass, report.as_deref()) {
                 let _ = datagrams.send_to(&answer, from);
             }
         });
@@ -101,26 +140,40 @@ fn served(
 }
 
 /// The answer to `asked`: the resolver's, through `pass`, given back under the id and
-/// question asked, where it is passed on and answers the query passed.
+/// question asked, where it is passed on and answers the query passed. A refusal the log
+/// reports is written through `report`.
 fn answered(
     asked: &[u8],
     names: &BTreeSet<String>,
     pass: &dyn Fn(&[u8]) -> Option<Vec<u8>>,
+    report: Option<&Reporting>,
 ) -> Option<Vec<u8>> {
     match judged(asked, names, &mut drawn) {
         Verdict::Passed(passed) => pass(&passed.query).and_then(|answer| passed.answered(&answer)),
-        Verdict::Refused(answer) => Some(answer),
+        Verdict::Refused(answer, refused) => {
+            if let Some(report) = report {
+                report.report(&refused);
+            }
+            Some(answer)
+        }
         Verdict::Dropped => None,
     }
 }
 
 /// Answer each question the stream `stream` asks, each written after its length, until
-/// one goes unanswered or the stream ends.
-fn streamed(mut stream: TcpStream, names: &BTreeSet<String>, upstream: Upstream) -> Option<()> {
+/// one goes unanswered or the stream ends, writing each refusal the log reports through
+/// `report`.
+fn streamed(
+    mut stream: TcpStream,
+    names: &BTreeSet<String>,
+    upstream: Upstream,
+    report: Option<&Reporting>,
+) -> Option<()> {
     stream.set_read_timeout(Some(WITHIN)).ok()?;
     loop {
         let asked = framed(&mut stream)?;
-        let answer = answered(&asked, names, &|query| passed_stream(query, upstream))?;
+        let pass = |query: &[u8]| passed_stream(query, upstream);
+        let answer = answered(&asked, names, &pass, report)?;
         write_framed(&mut stream, &answer).ok()?;
     }
 }

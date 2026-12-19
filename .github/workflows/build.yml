@@ -230,6 +230,10 @@ jobs:
                 failed=1
               fi
               exit "$failed"'
+          if docker logs fence-stack 2>&1 | grep "^fence: refused "; then
+            echo "::error::a fence not asked to report its refusals wrote one"
+            exit 1
+          fi
           docker rm -fv fence-stack fence-stack-peer >/dev/null
           docker network rm fence-stack >/dev/null
       - name: Refuses to hold a service inside the stack without its networks
@@ -246,6 +250,120 @@ jobs:
             docker run --rm --network fence-check --cap-drop ALL --cap-add NET_ADMIN "$@" || code=$?
             if [ "$code" -ne 2 ]; then
               echo "::error::with the networks ${said}, the stack-only fence exited ${code} rather than refusing to start"
+              exit 1
+            fi
+          done
+      - name: Puts the reporting ruleset in place, listening for its refusals, holding NET_ADMIN alone
+        run: |
+          set -euo pipefail
+          code=0
+          said=$(docker run --rm --network none --read-only --cap-drop ALL --cap-add NET_ADMIN \
+            fence:check nftables reported 2>&1) || code=$?
+          if [ "$code" -ne 0 ] || [ "$said" != held ]; then
+            echo "::error::the fence's reported nftables probe exited ${code} and answered '${said}', not 'held'"
+            exit 1
+          fi
+          code=0
+          docker run --rm --network none --cap-drop ALL fence:check nftables reported >/dev/null 2>&1 || code=$?
+          if [ "$code" -ne 1 ]; then
+            echo "::error::without NET_ADMIN, the reported probe exited ${code} rather than saying the rules cannot be held"
+            exit 1
+          fi
+          code=0
+          docker run --rm --network none fence:check nftables everything >/dev/null 2>&1 || code=$?
+          if [ "$code" -ne 2 ]; then
+            echo "::error::a ruleset the probe does not know exited ${code}, not 2"
+            exit 1
+          fi
+      - name: Reporting, lets through exactly its stand-ins and writes a line for each refusal
+        run: |
+          set -euo pipefail
+          python3 -m http.server 18080 --bind 0.0.0.0 >/dev/null 2>&1 &
+          python3 -m http.server 18081 --bind 0.0.0.0 >/dev/null 2>&1 &
+          docker network create --subnet 172.30.9.0/24 --gateway 172.30.9.1 fence-report >/dev/null
+          docker run -d --name fence-report --network fence-report --read-only \
+            --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges --dns-search . \
+            --add-host stand-in:host-gateway \
+            -e LEMONFIBER_FENCE_HOST_ADDRESSES=203.0.113.9 \
+            -e LEMONFIBER_FENCE_NETWORKS=172.30.9.0/24=172.30.9.1 \
+            -e LEMONFIBER_FENCE_NAMES=fence-report-peer \
+            -e LEMONFIBER_FENCE_REPORTED=refusals \
+            -e "LEMONFIBER_FENCE_PASSES=stand-in:18080 stand-in:443:18081" fence:check stack
+          healthy=no
+          for _ in $(seq 1 20); do
+            if docker exec fence-report /usr/local/bin/fence health; then
+              healthy=yes
+              break
+            fi
+            sleep 1
+          done
+          if [ "$healthy" != yes ]; then
+            docker logs fence-report
+            echo "::error::the reporting fence did not report its rules in force"
+            exit 1
+          fi
+          docker run --rm --network container:fence-report --cap-drop ALL \
+            --entrypoint /bin/sh fence:check -c '
+              failed=0
+              for port in 18080 18081 443; do
+                if ! nc -z -w 2 stand-in "$port"; then
+                  echo "::error::the stand-in was not reached on port $port"
+                  failed=1
+                fi
+              done
+              for port in 22 80 8080; do
+                if nc -z -w 2 stand-in "$port" 2>/dev/null; then
+                  echo "::error::the stand-in was reached on port $port, which is not let through"
+                  failed=1
+                fi
+              done
+              if nc -z -w 2 1.1.1.1 443 2>/dev/null; then
+                echo "::error::the internet was reached from behind a reporting fence"
+                failed=1
+              fi
+              nslookup leak.example.com >/dev/null 2>&1 || true
+              exit "$failed"'
+          sleep 1
+          logged=$(docker logs fence-report 2>&1)
+          echo "$logged"
+          for line in "fence: refused question leak.example.com" "fence: refused connection 1.1.1.1 443"; do
+            if ! grep -qxF "$line" <<<"$logged"; then
+              echo "::error::the refusal log lacks '${line}'"
+              exit 1
+            fi
+          done
+          gateway=$(docker exec fence-report awk '$2 == "stand-in" { print $1 }' /etc/hosts)
+          if ! grep -qxF "fence: refused connection ${gateway} 22" <<<"$logged"; then
+            echo "::error::the refusal log lacks the stand-in on a port not let through"
+            exit 1
+          fi
+          if grep -E "^fence: refused connection ${gateway//./\\.} (18080|18081|443)$" <<<"$logged"; then
+            echo "::error::a connection let through was reported refused"
+            exit 1
+          fi
+          docker rm -fv fence-report >/dev/null
+          docker network rm fence-report >/dev/null
+      - name: Refuses a let-through it cannot hold exactly
+        run: |
+          set -euo pipefail
+          for case in "far:1.1.1.1 far:443" "near:127.0.0.1 near:80" "meta:169.254.169.254 meta:80" \
+            "zero:10.0.0.7 zero:0" "wide:10.0.0.7 wide:*" "range:10.0.0.7 range:80-90" \
+            "absent:10.0.0.7 nowhere:80" "unreported:10.0.0.7 unreported:80"; do
+            host=${case%% *}
+            passes=${case#* }
+            reported=refusals
+            if [ "${host%%:*}" = unreported ]; then
+              reported=
+            fi
+            code=0
+            docker run --rm --network fence-check --cap-drop ALL --cap-add NET_ADMIN \
+              --add-host "$host" \
+              -e LEMONFIBER_FENCE_HOST_ADDRESSES=203.0.113.9 \
+              -e LEMONFIBER_FENCE_NETWORKS=172.30.8.0/24=172.30.8.1 -e LEMONFIBER_FENCE_NAMES=peer \
+              ${reported:+-e LEMONFIBER_FENCE_REPORTED=$reported} \
+              -e "LEMONFIBER_FENCE_PASSES=${passes}" fence:check stack || code=$?
+            if [ "$code" -ne 2 ]; then
+              echo "::error::with ${host} and the let-through ${passes}, the fence exited ${code} rather than refusing to start"
               exit 1
             fi
           done

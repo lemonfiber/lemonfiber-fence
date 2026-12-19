@@ -25,7 +25,15 @@
 //! reusing a flow the fence opened is refused too, while the answers sent back over a
 //! connection pass.
 //!
-//! Both rulesets refuse every address the namespace's own routes class as broadcast,
+//! A fence holding its service inside the stack may be asked to report its refusals, for a
+//! recording. Its rules are then the same but for three things: a new TCP connection to each
+//! address and port of the let-through it is handed passes ahead of every refusal, where the
+//! namespace's routes class the address as one host; a connection on a port the let-through
+//! carries is sent on to the port it is carried to at the same address first; and every
+//! refusal goes through one chain that logs each new connection it refuses before it
+//! refuses it.
+//!
+//! Every ruleset refuses every address the namespace's own routes class as broadcast,
 //! multicast or anycast.
 //!
 //! The chain runs before the engine moves the resolver's port, which it does at
@@ -34,6 +42,8 @@
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 
+use crate::passes::Pass;
+use crate::refusals::{GROUP, SNAPLEN};
 use crate::resolving::{MARK, PORT};
 
 /// The table the fence installs, by the name it is listed under.
@@ -83,11 +93,13 @@ const SHARED_ENDS_V4: u8 = 30;
 /// than a host.
 const SHARED_FIRST_V6: u8 = 126;
 
-/// The priority the chain sending the namespace's questions to the fence's own answer runs
-/// at among the nat chains: before the engine moves the resolver's port, at `dstnat`. Every
-/// nat chain runs where the kernel's own address translation does, so the filter chain
-/// holding a service inside the stack runs after them, at `filter`, and sees each question
-/// already sent on and the resolver's port already moved.
+/// The priority the chains sending the namespace's questions to the fence's own answer, and
+/// a let-through's carried connections to the port they are carried to, run at among the
+/// nat chains: before the engine moves the resolver's port, at `dstnat`. Every nat chain
+/// runs where the kernel's own address translation does, so the filter chain holding a
+/// service inside the stack runs after them, at `filter`, and sees each question already
+/// sent on, the resolver's port already moved and each carried connection already on the
+/// port it is carried to.
 const REDIRECTED_FIRST: i32 = -160;
 
 /// The IPv6 addresses no range of the core's list covers: the unspecified address and
@@ -200,7 +212,7 @@ fn network(one: &str) -> Option<Network> {
 }
 
 /// `address` with every bit past the first `prefix` cleared, where `prefix` fits its family.
-fn masked(address: IpAddr, prefix: u8) -> Option<IpAddr> {
+pub(crate) fn masked(address: IpAddr, prefix: u8) -> Option<IpAddr> {
     match address {
         IpAddr::V4(one) if prefix <= 32 => {
             let kept = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
@@ -223,8 +235,19 @@ fn masked(address: IpAddr, prefix: u8) -> Option<IpAddr> {
 /// gateway, nor is one of `hosts`, nor a broadcast, multicast or anycast address, out of the
 /// namespace's own loopback interface to any address but the resolver's, and to the
 /// resolver on the port it was asked on, and every other is refused.
+///
+/// Where it reports its refusals, `reported` holds its let-through: a new TCP connection to
+/// each address and port it names passes, ahead of every address refused, where the
+/// namespace's routes class the address as one host; one on a port it carries is sent on
+/// to the port it is carried to first, and passes there. Every refusal then goes through
+/// one chain, which logs each new connection it refuses to [`GROUP`] before it refuses it.
 #[must_use]
-pub fn within(table: &str, networks: &[Network], hosts: &[IpAddr]) -> String {
+pub fn within(
+    table: &str,
+    networks: &[Network],
+    hosts: &[IpAddr],
+    reported: Option<&[Pass]>,
+) -> String {
     let inside = |v4: bool| {
         listed(
             networks
@@ -245,41 +268,125 @@ pub fn within(table: &str, networks: &[Network], hosts: &[IpAddr]) -> String {
                 .map(|one| one.to_string()),
         )
     };
+    let refuse = if reported.is_some() {
+        "goto refused"
+    } else {
+        "reject"
+    };
+    let (passes_sets, passing, reporting) = reported.map_or_else(
+        || (String::new(), String::new(), String::new()),
+        |passes| {
+            (
+                format!(
+                    "{}{}",
+                    pairs("passes_v4", "ipv4_addr", &passed(passes, true)),
+                    pairs("passes_v6", "ipv6_addr", &passed(passes, false)),
+                ),
+                "\t\tfib daddr type unicast ip daddr . tcp dport @passes_v4 accept\n\
+                 \t\tfib daddr type unicast ip6 daddr . tcp dport @passes_v6 accept\n"
+                    .to_owned(),
+                format!(
+                    "\tchain refused {{\n\
+                     \t\tct state new log group {GROUP} snaplen {SNAPLEN} queue-threshold 1\n\
+                     \t\treject\n\
+                     \t}}\n\
+                     \tchain carrying {{\n\
+                     \t\ttype nat hook output priority {REDIRECTED_FIRST}; policy accept;\n\
+                     {}\
+                     \t}}\n",
+                    carried(passes)
+                ),
+            )
+        },
+    );
     format!(
         "table inet {table}\n\
          delete table inet {table}\n\
          table inet {table} {{\n\
-         {}{}{}{}\
+         {}{}{}{}{passes_sets}\
          \tchain output {{\n\
          \t\ttype filter hook output priority filter; policy accept;\n\
          \t\tmeta mark {MARK:#x} ct mark set meta mark\n\
-         \t\tip daddr {RESOLVER} ct direction original meta mark != {MARK:#x} reject\n\
-         \t\tip daddr {RESOLVER} ct direction original ct mark != {MARK:#x} reject\n\
+         \t\tip daddr {RESOLVER} ct direction original meta mark != {MARK:#x} {refuse}\n\
+         \t\tip daddr {RESOLVER} ct direction original ct mark != {MARK:#x} {refuse}\n\
          \t\tct state established,related accept\n\
          \t\toif \"{LOOPBACK}\" ip daddr != {RESOLVER} accept\n\
          \t\toif \"{LOOPBACK}\" meta nfproto ipv6 accept\n\
          \t\tmeta mark {MARK:#x} ct mark {MARK:#x} ip daddr {RESOLVER} \
          meta l4proto {{ tcp, udp }} ct original proto-dst 53 accept\n\
-         \t\tip daddr @barred_v4 reject\n\
-         \t\tip6 daddr @barred_v6 reject\n\
+         {passing}\
+         \t\tip daddr @barred_v4 {refuse}\n\
+         \t\tip6 daddr @barred_v6 {refuse}\n\
          \t\tip6 daddr {{ {NEIGHBOUR_DESTINATIONS} }} icmpv6 type {{ {NEIGHBOURS} }} \
          ip6 hoplimit {NEIGHBOUR_HOP_LIMIT} accept\n\
-         \t\tfib daddr type {{ {SHARED} }} reject\n\
+         \t\tfib daddr type {{ {SHARED} }} {refuse}\n\
          \t\tip daddr @inside_v4 accept\n\
          \t\tip6 daddr @inside_v6 accept\n\
-         \t\treject\n\
+         \t\t{refuse}\n\
          \t}}\n\
          \tchain resolving {{\n\
          \t\ttype nat hook output priority {REDIRECTED_FIRST}; policy accept;\n\
          \t\tmeta mark != {MARK:#x} ip daddr {RESOLVER} udp dport 53 redirect to :{PORT}\n\
          \t\tmeta mark != {MARK:#x} ip daddr {RESOLVER} tcp dport 53 redirect to :{PORT}\n\
          \t}}\n\
+         {reporting}\
          }}\n",
         set("inside_v4", "ipv4_addr", &inside(true)),
         set("inside_v6", "ipv6_addr", &inside(false)),
         set("barred_v4", "ipv4_addr", &barred(true)),
         set("barred_v6", "ipv6_addr", &barred(false)),
     )
+}
+
+/// Each address and port of `passes` of one family a connection passes to, as one set's
+/// elements: the port it is carried to, where it is.
+fn passed(passes: &[Pass], v4: bool) -> String {
+    listed(
+        passes
+            .iter()
+            .filter(|one| one.address.is_ipv4() == v4)
+            .map(|one| format!("{} . {}", one.address, one.answered)),
+    )
+}
+
+/// The rules sending each connection on a carried port of `passes` on to the port it is
+/// carried to, at the same address.
+fn carried(passes: &[Pass]) -> String {
+    passes
+        .iter()
+        .filter(|one| one.carried())
+        .map(|one| match one.address {
+            IpAddr::V4(address) => format!(
+                "\t\tip daddr {address} tcp dport {} dnat ip to {address}:{}\n",
+                one.asked, one.answered
+            ),
+            IpAddr::V6(address) => format!(
+                "\t\tip6 daddr {address} tcp dport {} dnat ip6 to [{address}]:{}\n",
+                one.asked, one.answered
+            ),
+        })
+        .collect()
+}
+
+/// The set `name` of addresses of `kind` and ports, holding `elements` where there are
+/// any.
+fn pairs(name: &str, kind: &str, elements: &str) -> String {
+    let held = holding(elements);
+    format!(
+        "\tset {name} {{\n\
+         \t\ttype {kind} . inet_service\n\
+         {held}\
+         \t}}\n"
+    )
+}
+
+/// The line of a set holding `elements`, where there are any.
+fn holding(elements: &str) -> String {
+    if elements.is_empty() {
+        String::new()
+    } else {
+        format!("\t\telements = {{ {elements} }}\n")
+    }
 }
 
 /// Each of `elements`, as one set's elements.
@@ -289,11 +396,7 @@ fn listed(elements: impl Iterator<Item = String>) -> String {
 
 /// The set `name` of addresses of `kind`, holding `elements` where there are any.
 fn set(name: &str, kind: &str, elements: &str) -> String {
-    let held = if elements.is_empty() {
-        String::new()
-    } else {
-        format!("\t\telements = {{ {elements} }}\n")
-    };
+    let held = holding(elements);
     format!(
         "\tset {name} {{\n\
          \t\ttype {kind}\n\
