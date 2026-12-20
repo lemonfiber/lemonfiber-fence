@@ -4,8 +4,13 @@
 //! the engine's resolver forwards a name it does not hold beyond the host. A question
 //! passed on is rebuilt from the name it matched, under an id the fence draws, so none of
 //! the bits the asker chose ride on to the resolver.
+//!
+//! A fence reporting its refusals may also be handed suffixes, each standing for every name
+//! one label beneath it: a question for such a name's address it answers itself, with the
+//! addresses its hosts file gives the suffix, and never passes on.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
 
 /// The setting naming the stack's services a question may ask for.
 pub const NAMES: &str = "LEMONFIBER_FENCE_NAMES";
@@ -42,9 +47,24 @@ const ONE_QUESTION: [u8; 2] = [0, 1];
 /// How many bytes a question's type and class hold.
 const TYPED: usize = 4;
 
+/// The type and class of a question for an IPv4 address, on the internet.
+const ADDRESS_V4: [u8; TYPED] = [0, 1, 0, 1];
+
+/// The type and class of a question for an IPv6 address, on the internet.
+const ADDRESS_V6: [u8; TYPED] = [0, 28, 0, 1];
+
 /// The type and class a question passed on may ask for: an IPv4 or an IPv6 address, on
 /// the internet.
-const ASKED: [[u8; TYPED]; 2] = [[0, 1, 0, 1], [0, 28, 0, 1]];
+const ASKED: [[u8; TYPED]; 2] = [ADDRESS_V4, ADDRESS_V6];
+
+/// The bit of the header's first flag byte marking an answer as the fence's own.
+const AUTHORITATIVE: u8 = 0x04;
+
+/// Where an answer's records name the question's name: a pointer to just past the header.
+const QUESTIONS_NAME: [u8; 2] = [0xc0, 12];
+
+/// How long an address the fence answers itself may be kept, in seconds.
+const KEPT_FOR: u32 = 60;
 
 /// How many ids the fence draws for one query before it gives up on an id unlike the
 /// asker's.
@@ -55,6 +75,9 @@ const DRAWS: usize = 8;
 pub enum Verdict {
     /// Passed on to the engine's resolver.
     Passed(Passed),
+    /// Answered by the fence itself with this message, for a name beneath a suffix it was
+    /// handed.
+    Answered(Vec<u8>),
     /// Answered with this message, refused or failed, and never passed on, and what the
     /// question asked for.
     Refused(Vec<u8>, Asked),
@@ -120,6 +143,17 @@ impl Passed {
     }
 }
 
+/// What a question may ask for: each name passed on to the engine's resolver, and each
+/// suffix a name one label beneath which the fence answers itself, with the addresses it
+/// answers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Askable {
+    /// Each name passed on, lowercase.
+    pub names: BTreeSet<String>,
+    /// Each suffix, lowercase, and the addresses a name beneath it is answered with.
+    pub beneath: BTreeMap<String, BTreeSet<IpAddr>>,
+}
+
 /// The names the fence is handed, read from `said`: each a service's name, separated by
 /// commas or whitespace, without regard to case or a trailing dot.
 ///
@@ -146,14 +180,10 @@ pub fn drawn() -> Option<u16> {
     Some(u16::from_be_bytes(id))
 }
 
-/// What becomes of the question `message`, where `names` are the names it may ask for and
+/// What becomes of the question `message`, where `askable` is what it may ask for and
 /// `draw` draws the id a query passed on is sent under.
 #[must_use]
-pub fn judged(
-    message: &[u8],
-    names: &BTreeSet<String>,
-    draw: &mut dyn FnMut() -> Option<u16>,
-) -> Verdict {
+pub fn judged(message: &[u8], askable: &Askable, draw: &mut dyn FnMut() -> Option<u16>) -> Verdict {
     let (Some(header), Some(section)) = (message.get(..HEADER), message.get(HEADER..)) else {
         return Verdict::Dropped;
     };
@@ -173,8 +203,11 @@ pub fn judged(
     let typed = asked
         .get(asked.len().saturating_sub(TYPED)..)
         .unwrap_or_default();
-    let Some(entry) = names.get(&name) else {
-        return Verdict::Refused(refusal(header, asked, REFUSED), Asked::Unhanded(name));
+    let Some(entry) = askable.names.get(&name) else {
+        return match beneath(&name, askable) {
+            Some(addresses) => answered_here(header, asked, typed, addresses),
+            None => Verdict::Refused(refusal(header, asked, REFUSED), Asked::Unhanded(name)),
+        };
     };
     if !ASKED.iter().any(|one| one.as_slice() == typed) {
         return Verdict::Refused(refusal(header, asked, REFUSED), Asked::Handed);
@@ -196,6 +229,57 @@ pub fn judged(
         under,
         asked: asked.to_vec(),
     })
+}
+
+/// The addresses a name one label beneath a suffix `askable` holds is answered with, where
+/// `name` is one.
+fn beneath<'a>(name: &str, askable: &'a Askable) -> Option<&'a BTreeSet<IpAddr>> {
+    let (_, suffix) = name.split_once('.')?;
+    askable.beneath.get(suffix)
+}
+
+/// The fence's own answer to the question `asked` of the type and class `typed`, whose
+/// header is `header`: each of `addresses` of the family it asks for, or refused where it
+/// asks for no address on the internet.
+fn answered_here(
+    header: &[u8],
+    asked: &[u8],
+    typed: &[u8],
+    addresses: &BTreeSet<IpAddr>,
+) -> Verdict {
+    if !ASKED.iter().any(|one| one.as_slice() == typed) {
+        return Verdict::Refused(refusal(header, asked, REFUSED), Asked::Handed);
+    }
+    let v4 = typed == ADDRESS_V4.as_slice();
+    let records: Vec<Vec<u8>> = addresses
+        .iter()
+        .filter_map(|address| match address {
+            IpAddr::V4(one) if v4 => Some(one.octets().to_vec()),
+            IpAddr::V6(one) if !v4 => Some(one.octets().to_vec()),
+            IpAddr::V4(_) | IpAddr::V6(_) => None,
+        })
+        .collect();
+    let flags = header.get(2).copied().unwrap_or_default();
+    let mut answer = Vec::with_capacity(HEADER + asked.len() + records.len() * 32);
+    answer.extend_from_slice(header.get(..2).unwrap_or_default());
+    answer.push(ANSWER | AUTHORITATIVE | (flags & RECURSION));
+    answer.push(0);
+    answer.extend_from_slice(&ONE_QUESTION);
+    answer.extend_from_slice(
+        &u16::try_from(records.len())
+            .unwrap_or_default()
+            .to_be_bytes(),
+    );
+    answer.extend_from_slice(&[0, 0, 0, 0]);
+    answer.extend_from_slice(asked);
+    for data in records {
+        answer.extend_from_slice(&QUESTIONS_NAME);
+        answer.extend_from_slice(typed);
+        answer.extend_from_slice(&KEPT_FOR.to_be_bytes());
+        answer.extend_from_slice(&u16::try_from(data.len()).unwrap_or_default().to_be_bytes());
+        answer.extend_from_slice(&data);
+    }
+    Verdict::Answered(answer)
 }
 
 /// The name the question at the start of `section` asks for, lowercase, and the question

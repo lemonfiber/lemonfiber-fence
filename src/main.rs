@@ -24,6 +24,7 @@
 mod addresses;
 mod applying;
 mod ask;
+mod discovery;
 mod names;
 mod passes;
 mod refusals;
@@ -149,7 +150,8 @@ fn fence() -> ExitCode {
 
 /// Put the rules passing only what is inside the stack's networks in place, then hold the
 /// namespace. Where it is asked to report its refusals, it listens for them before the
-/// rules go in, holds the let-through it is handed, and ends where the log stops.
+/// rules go in, holds the let-through and drops the discovery it is handed, answers the
+/// names beneath each suffix of the let-through itself, and ends where the log stops.
 fn held_inside() -> ExitCode {
     let hosts =
         handed(rules::HOST_ADDRESSES).and_then(|said| rules::host_addresses(said.as_deref()));
@@ -162,11 +164,19 @@ fn held_inside() -> ExitCode {
                 .map_err(|why| format!("{} cannot be read: {why}", passes::HOSTS))
         })
     });
+    let dropped =
+        handed(discovery::DISCOVERY).and_then(|said| discovery::discovery(said.as_deref()));
     let settled = hosts.and_then(|hosts| {
         let reported = reported?;
-        Ok((hosts, networks?, names?, passes::held(reported, through?)?))
+        Ok((
+            hosts,
+            networks?,
+            names?,
+            passes::held(reported, through?)?,
+            discovery::held(reported, dropped?)?,
+        ))
     });
-    let (hosts, networks, names, through) = match settled {
+    let (hosts, networks, names, through, dropped) = match settled {
         Ok(settled) => settled,
         Err(why) => return refused(&why),
     };
@@ -181,7 +191,8 @@ fn held_inside() -> ExitCode {
         (
             applying::Held::Reported,
             "fence: the namespace reaches nothing outside the stack's networks but its \
-             let-through, resolves only the stack's names, and reports what it refuses",
+             let-through, drops the discovery it was handed, resolves only the stack's names \
+             and the let-through's suffixes, and reports what it refuses",
         )
     } else {
         (
@@ -190,11 +201,14 @@ fn held_inside() -> ExitCode {
              resolves only the stack's names",
         )
     };
-    let passes = through.as_ref().map(|through| through.passes.as_slice());
+    let reporting = through.as_ref().map(|through| rules::Reported {
+        passes: &through.passes,
+        discovery: &dropped,
+    });
     if let Err(why) = applying::applied(
         &applying::NFT,
         rules::TABLE,
-        &rules::within(rules::TABLE, &networks, &hosts, passes),
+        &rules::within(rules::TABLE, &networks, &hosts, reporting),
         held,
     ) {
         eprintln!("fence: {why}");
@@ -208,13 +222,18 @@ fn held_inside() -> ExitCode {
         });
     }
     eprintln!("{said}");
+    let beneath = through
+        .as_ref()
+        .map(|through| through.beneath.clone())
+        .unwrap_or_default();
     let report = through.map(|through| {
         std::sync::Arc::new(resolving::Reporting {
             write: resolving::written,
             unreported: through.names,
         })
     });
-    let Err(why) = resolving::answering(resolving::ANSWERING, names, &report);
+    let askable = names::Askable { names, beneath };
+    let Err(why) = resolving::answering(resolving::ANSWERING, askable, &report);
     eprintln!("fence: cannot answer on {}: {why}", resolving::ANSWERING);
     ExitCode::FAILURE
 }

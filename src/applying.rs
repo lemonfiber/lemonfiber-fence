@@ -5,11 +5,14 @@
 //! and are read back before the fence calls itself ready: a ruleset `nft` accepted and
 //! the kernel does not hold is a fence that refuses nothing.
 
+use std::collections::BTreeSet;
 use std::io::Write as _;
+use std::net::Ipv4Addr;
 use std::process::{Command, Stdio};
 
+use crate::discovery::Discovery;
 use crate::passes::Pass;
-use crate::rules::{ruleset, within, Network, PROBE};
+use crate::rules::{ruleset, within, Network, Reported, PROBE};
 
 /// What running `nft` came to: whether it succeeded, and what it printed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,8 +82,8 @@ pub enum Held {
     Refusing,
     /// Nothing passed but what is inside the stack's networks.
     Inside,
-    /// Nothing passed but what is inside the stack's networks and the let-through, each
-    /// refusal reported.
+    /// Nothing passed but what is inside the stack's networks and the let-through, the
+    /// discovery dropped, each refusal reported.
     Reported,
 }
 
@@ -116,9 +119,13 @@ impl Held {
                 "set barred_v6",
                 "set passes_v4",
                 "set passes_v6",
+                "set discovery_udp",
+                "set discovery_igmp",
                 "chain output",
                 "fib daddr type unicast ip daddr . tcp dport @passes_v4 accept",
                 "fib daddr type unicast ip6 daddr . tcp dport @passes_v6 accept",
+                "ip daddr . udp dport @discovery_udp drop",
+                "ip protocol igmp ip daddr @discovery_igmp drop",
                 "ip daddr @barred_v4 goto refused",
                 "ip6 daddr @barred_v6 goto refused",
                 "ip daddr @inside_v4 accept",
@@ -182,10 +189,20 @@ const PROBED_PASSES: [Pass; 2] = [
     },
 ];
 
+/// The discovery the reported probe's ruleset drops: one UDP group and port, and one IGMP
+/// group.
+fn probed_discovery() -> Discovery {
+    Discovery {
+        udp: BTreeSet::from([(Ipv4Addr::new(239, 255, 255, 250), 1900)]),
+        igmp: BTreeSet::from([Ipv4Addr::new(224, 0, 0, 22)]),
+    }
+}
+
 /// Whether the namespace this runs in can hold the rules of a fence holding its service
 /// inside the stack and reporting its refusals: `listen` binds a listener to the refusal
-/// log, then that ruleset, with a let-through passing one port and carrying another, is put
-/// in place under [`PROBE`], read back, and taken away again.
+/// log, then that ruleset, with a let-through passing one port and carrying another and
+/// discovery of each kind dropped, is put in place under [`PROBE`], read back, and taken
+/// away again.
 ///
 /// # Errors
 ///
@@ -196,7 +213,16 @@ pub fn probed_reported(
     listen: &dyn Fn() -> Result<(), String>,
 ) -> Result<(), String> {
     listen()?;
-    let rules = within(PROBE, &[PROBED_NETWORK], &[], Some(&PROBED_PASSES));
+    let discovery = probed_discovery();
+    let rules = within(
+        PROBE,
+        &[PROBED_NETWORK],
+        &[],
+        Some(Reported {
+            passes: &PROBED_PASSES,
+            discovery: &discovery,
+        }),
+    );
     applied(nft, PROBE, &rules, Held::Reported)?;
     taken_away(nft)
 }

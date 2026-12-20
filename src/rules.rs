@@ -26,12 +26,13 @@
 //! connection pass.
 //!
 //! A fence holding its service inside the stack may be asked to report its refusals, for a
-//! recording. Its rules are then the same but for three things: a new TCP connection to each
+//! recording. Its rules are then the same but for four things: a new TCP connection to each
 //! address and port of the let-through it is handed passes ahead of every refusal, where the
-//! namespace's routes class the address as one host; a connection on a port the let-through
-//! carries is sent on to the port it is carried to at the same address first; and every
-//! refusal goes through one chain that logs each new connection it refuses before it
-//! refuses it.
+//! namespace's routes class the address as one host; each UDP datagram and IGMP packet to
+//! the discovery it is handed is dropped ahead of every refusal, never reaching anything
+//! and never logged; a connection on a port the let-through carries is sent on to the port
+//! it is carried to at the same address first; and every refusal goes through one chain
+//! that logs each new connection it refuses before it refuses it.
 //!
 //! Every ruleset refuses every address the namespace's own routes class as broadcast,
 //! multicast or anycast.
@@ -42,6 +43,7 @@
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 
+use crate::discovery::Discovery;
 use crate::passes::Pass;
 use crate::refusals::{GROUP, SNAPLEN};
 use crate::resolving::{MARK, PORT};
@@ -230,23 +232,35 @@ pub(crate) fn masked(address: IpAddr, prefix: u8) -> Option<IpAddr> {
     }
 }
 
+/// What a fence reporting its refusals holds beside the rules holding its service inside the
+/// stack.
+#[derive(Debug, Clone, Copy)]
+pub struct Reported<'a> {
+    /// Each address and port a new TCP connection passes to.
+    pub passes: &'a [Pass],
+    /// The discovery it drops.
+    pub discovery: &'a Discovery,
+}
+
 /// The ruleset a fence holding its service inside the stack installs under `table`:
 /// a new connection passes to an address inside one of `networks` that neither reaches its
 /// gateway, nor is one of `hosts`, nor a broadcast, multicast or anycast address, out of the
 /// namespace's own loopback interface to any address but the resolver's, and to the
 /// resolver on the port it was asked on, and every other is refused.
 ///
-/// Where it reports its refusals, `reported` holds its let-through: a new TCP connection to
-/// each address and port it names passes, ahead of every address refused, where the
-/// namespace's routes class the address as one host; one on a port it carries is sent on
-/// to the port it is carried to first, and passes there. Every refusal then goes through
-/// one chain, which logs each new connection it refuses to [`GROUP`] before it refuses it.
+/// Where it reports its refusals, `reported` holds its let-through and its discovery: a new
+/// TCP connection to each address and port the let-through names passes, ahead of every
+/// address refused, where the namespace's routes class the address as one host; one on a
+/// port it carries is sent on to the port it is carried to first, and passes there; each
+/// UDP datagram and IGMP packet to the discovery is dropped, ahead of every address refused.
+/// Every refusal then goes through one chain, which logs each new connection it refuses to
+/// [`GROUP`] before it refuses it.
 #[must_use]
 pub fn within(
     table: &str,
     networks: &[Network],
     hosts: &[IpAddr],
-    reported: Option<&[Pass]>,
+    reported: Option<Reported<'_>>,
 ) -> String {
     let inside = |v4: bool| {
         listed(
@@ -275,15 +289,19 @@ pub fn within(
     };
     let (passes_sets, passing, reporting) = reported.map_or_else(
         || (String::new(), String::new(), String::new()),
-        |passes| {
+        |Reported { passes, discovery }| {
             (
                 format!(
-                    "{}{}",
+                    "{}{}{}{}",
                     pairs("passes_v4", "ipv4_addr", &passed(passes, true)),
                     pairs("passes_v6", "ipv6_addr", &passed(passes, false)),
+                    pairs("discovery_udp", "ipv4_addr", &sent_udp(discovery)),
+                    set("discovery_igmp", "ipv4_addr", &sent_igmp(discovery)),
                 ),
                 "\t\tfib daddr type unicast ip daddr . tcp dport @passes_v4 accept\n\
-                 \t\tfib daddr type unicast ip6 daddr . tcp dport @passes_v6 accept\n"
+                 \t\tfib daddr type unicast ip6 daddr . tcp dport @passes_v6 accept\n\
+                 \t\tip daddr . udp dport @discovery_udp drop\n\
+                 \t\tip protocol igmp ip daddr @discovery_igmp drop\n"
                     .to_owned(),
                 format!(
                     "\tchain refused {{\n\
@@ -347,6 +365,21 @@ fn passed(passes: &[Pass], v4: bool) -> String {
             .filter(|one| one.address.is_ipv4() == v4)
             .map(|one| format!("{} . {}", one.address, one.answered)),
     )
+}
+
+/// Each address and port of `discovery` a UDP datagram is dropped to, as one set's elements.
+fn sent_udp(discovery: &Discovery) -> String {
+    listed(
+        discovery
+            .udp
+            .iter()
+            .map(|(address, port)| format!("{address} . {port}")),
+    )
+}
+
+/// Each address of `discovery` an IGMP packet is dropped to, as one set's elements.
+fn sent_igmp(discovery: &Discovery) -> String {
+    listed(discovery.igmp.iter().map(ToString::to_string))
 }
 
 /// The rules sending each connection on a carried port of `passes` on to the port it is

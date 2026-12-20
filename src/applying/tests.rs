@@ -312,6 +312,18 @@ const REPORTED: &str = "table inet lemonfiber_fence {
 \t\ttype ipv6_addr . inet_service
 \t}
 
+\tset discovery_udp {
+\t\ttype ipv4_addr . inet_service
+\t\telements = { 239.255.255.250 . 1900 }
+\t}
+
+\tset discovery_igmp {
+\t\ttype ipv4_addr
+\t\tflags interval
+\t\tauto-merge
+\t\telements = { 224.0.0.22 }
+\t}
+
 \tchain output {
 \t\ttype filter hook output priority filter; policy accept;
 \t\tmeta mark 0x00004c46 ct mark set meta mark
@@ -323,6 +335,8 @@ const REPORTED: &str = "table inet lemonfiber_fence {
 \t\tmeta mark 0x00004c46 ct mark 0x00004c46 ip daddr 127.0.0.11 meta l4proto { tcp, udp } ct original proto-dst 53 accept
 \t\tfib daddr type unicast ip daddr . tcp dport @passes_v4 accept
 \t\tfib daddr type unicast ip6 daddr . tcp dport @passes_v6 accept
+\t\tip daddr . udp dport @discovery_udp drop
+\t\tip protocol igmp ip daddr @discovery_igmp drop
 \t\tip daddr @barred_v4 goto refused
 \t\tip6 daddr @barred_v6 goto refused
 \t\tfib daddr type { broadcast, anycast, multicast } goto refused
@@ -349,7 +363,8 @@ const REPORTED: &str = "table inet lemonfiber_fence {
 }";
 
 /// A fence reporting its refusals is in force only while the kernel lists every set, rule
-/// and chain of that ruleset: the let-through, the log and the carrying chain among them.
+/// and chain of that ruleset: the let-through, the discovery dropped, the log and the
+/// carrying chain among them.
 #[test]
 fn a_table_reporting_its_refusals_is_in_force_only_with_its_own_rules() {
     let held = Fake::answering(vec![Ok(ran(true, REPORTED, ""))]);
@@ -357,6 +372,10 @@ fn a_table_reporting_its_refusals_is_in_force_only_with_its_own_rules() {
     for missing in [
         "set passes_v4",
         "fib daddr type unicast ip6 daddr . tcp dport @passes_v6 accept",
+        "set discovery_udp",
+        "set discovery_igmp",
+        "ip daddr . udp dport @discovery_udp drop",
+        "ip protocol igmp ip daddr @discovery_igmp drop",
         "ip daddr @barred_v4 goto refused",
         "chain refused",
         "ct state new log group 19526",
@@ -375,8 +394,8 @@ fn a_table_reporting_its_refusals_is_in_force_only_with_its_own_rules() {
 }
 
 /// The reported probe binds a listener first, then installs the ruleset reporting its
-/// refusals, with a let-through passing one port and carrying another, under the probe's
-/// own table, reads it back and takes it away again.
+/// refusals, with a let-through passing one port and carrying another and discovery of each
+/// kind dropped, under the probe's own table, reads it back and takes it away again.
 #[test]
 fn the_reported_probe_listens_installs_the_reporting_rules_and_takes_them_away() {
     let nft = Fake::answering(vec![
@@ -401,6 +420,14 @@ fn the_reported_probe_listens_installs_the_reporting_rules_and_takes_them_away()
         "{installed}"
     );
     assert!(installed.contains("log group 19526"), "{installed}");
+    assert!(
+        installed.contains("elements = { 239.255.255.250 . 1900 }"),
+        "{installed}"
+    );
+    assert!(
+        installed.contains("elements = { 224.0.0.22 }"),
+        "{installed}"
+    );
     assert_eq!(
         asked.get(2).map(|(args, _)| args.join(" ")),
         Some(format!("delete table inet {PROBE}"))

@@ -1,10 +1,11 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use super::{answered, framed, served, write_framed, Reporting, Upstream};
+use crate::names::Askable;
 
 static PASSED: AtomicUsize = AtomicUsize::new(0);
 
@@ -13,6 +14,18 @@ const LOOPBACK: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCA
 
 /// One way of asking the fence a question at an address.
 type Asking = fn(SocketAddr, &[u8]) -> Option<Vec<u8>>;
+
+/// What a question may ask for: `sonarr`, passed on, and any name one label beneath
+/// `hash.plex.direct`, answered by the fence at one address.
+fn stack() -> Askable {
+    Askable {
+        names: BTreeSet::from(["sonarr".to_owned()]),
+        beneath: BTreeMap::from([(
+            "hash.plex.direct".to_owned(),
+            BTreeSet::from([std::net::IpAddr::V4(Ipv4Addr::new(0, 250, 250, 254))]),
+        )]),
+    }
+}
 
 fn passing(asked: &[u8]) -> Option<Vec<u8>> {
     PASSED.fetch_add(1, Ordering::SeqCst);
@@ -70,7 +83,7 @@ fn fence(upstream: SocketAddr) -> Option<(SocketAddr, SocketAddr)> {
     let datagrams = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
     let streams = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
     let at = (datagrams.local_addr().ok()?, streams.local_addr().ok()?);
-    let names = BTreeSet::from(["sonarr".to_owned()]);
+    let names = stack();
     std::thread::spawn(move || {
         served(
             datagrams,
@@ -113,7 +126,7 @@ fn asked_over_a_stream(fence: SocketAddr, question: &[u8]) -> Option<Vec<u8>> {
 
 #[test]
 fn an_outside_name_is_answered_refused_and_never_passed_on_and_a_stack_name_is() {
-    let names = BTreeSet::from(["sonarr".to_owned()]);
+    let names = stack();
     let before = PASSED.load(Ordering::SeqCst);
     let refused = answered(&asking("exfil.example.net"), &names, &passing, None);
     assert_eq!(PASSED.load(Ordering::SeqCst), before);
@@ -193,7 +206,7 @@ fn the_fence_answers_where_it_is_told_and_passes_on_only_to_the_engines_resolver
     let free = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).and_then(|socket| socket.local_addr());
     assert!(free.is_ok(), "no socket on this machine's loopback");
     let at = free.unwrap_or(LOOPBACK);
-    std::thread::spawn(move || super::answering(at, BTreeSet::from(["sonarr".to_owned()]), &None));
+    std::thread::spawn(move || super::answering(at, stack(), &None));
     let refused = (0..50).find_map(|_| {
         asked_in_a_datagram_within(at, &asking("leak.example.net"), Duration::from_millis(100))
     });
@@ -205,7 +218,7 @@ fn the_fence_answers_where_it_is_told_and_passes_on_only_to_the_engines_resolver
         .as_ref()
         .ok()
         .and_then(|socket| socket.local_addr().ok());
-    let Err(refusal) = super::answering(held.unwrap_or(at), BTreeSet::new(), &None);
+    let Err(refusal) = super::answering(held.unwrap_or(at), Askable::default(), &None);
     assert_eq!(refusal.kind(), std::io::ErrorKind::AddrInUse);
 }
 
@@ -222,7 +235,7 @@ fn reported(line: &str) {
 /// name asked for a type that is not passed on; not reporting, nothing is written.
 #[test]
 fn a_question_refused_for_a_name_outside_the_stack_and_the_let_through_is_reported() {
-    let names = BTreeSet::from(["sonarr".to_owned()]);
+    let names = stack();
     let report = Reporting {
         write: reported,
         unreported: BTreeSet::from(["download-client".to_owned()]),
@@ -242,4 +255,21 @@ fn a_question_refused_for_a_name_outside_the_stack_and_the_let_through_is_report
         .unwrap_or_default();
     assert_eq!(lines, ["fence: refused question leak.example.net"]);
     super::written("fence: refused question written.example");
+}
+
+/// A question for a name beneath a handed suffix is answered by the fence itself, with the
+/// address it was handed, and never passed on.
+#[test]
+fn a_name_beneath_a_handed_suffix_is_answered_here_and_never_passed_on() {
+    let asked = AtomicUsize::new(0);
+    let pass = |_: &[u8]| {
+        asked.fetch_add(1, Ordering::SeqCst);
+        None
+    };
+    let answer = answered(&asking("host.hash.plex.direct"), &stack(), &pass, None);
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+    assert!(
+        answer.is_some_and(|answer| answer.ends_with(&[0, 4, 0, 250, 250, 254])),
+        "the fence answers the address it was handed"
+    );
 }
