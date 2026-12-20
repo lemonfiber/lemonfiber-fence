@@ -72,7 +72,7 @@ Asked to report its refusals, a fence may also be handed the link-local discover
 service sends whatever its settings say: UDP to an address and port, and IGMP to an
 address. It drops each such packet ahead of every refusal, never letting it through and
 never reporting it, and nothing else, so a service searching its link for devices, as Plex
-searches for UPnP devices and tuners, still has everything else it sends to a multicast or
+searches for media devices and tuners, still has everything else it sends to a multicast or
 broadcast address refused and reported. Only `224.0.0.0/24`, `239.255.255.250` and, for
 UDP alone, `255.255.255.255` can be named, none of which a router forwards; any other
 address, and every IPv6 one, makes the fence refuse to start.
