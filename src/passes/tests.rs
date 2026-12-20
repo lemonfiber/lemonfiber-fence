@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use super::{held, passes, reachable, LetThrough, Pass, REACHED_V4, REACHED_V6};
@@ -16,6 +16,7 @@ ff02::1\tip6-allnodes
 fd00::7\tsite
 192.168.1.20\tsolver
 192.168.1.21\tsolver
+0.250.250.254\t*.hash.plex.direct
 ";
 
 fn reading(file: &'static str) -> impl Fn() -> Result<String, String> {
@@ -237,4 +238,48 @@ fn a_let_through_is_held_only_while_refusals_are_reported() {
                 .to_owned()
         )
     );
+}
+
+/// A name `*.<suffix>` is looked up in the hosts file as it is written, passes as any
+/// other, and is held as the suffix the fence answers names beneath, not as a name.
+#[test]
+fn a_name_standing_beneath_a_suffix_passes_and_is_held_as_its_suffix() {
+    let held = through("*.HASH.plex.direct:32400:41240, curator:8080");
+    assert_eq!(
+        held.as_ref().map(|held| held.passes.clone()),
+        Ok(vec![
+            pass("0.250.250.254", 32400, 41240),
+            pass("172.17.0.1", 8080, 8080),
+        ])
+    );
+    assert_eq!(
+        held.as_ref().map(|held| held.names.clone()),
+        Ok(BTreeSet::from(["curator".to_owned()]))
+    );
+    assert_eq!(
+        held.map(|held| held.beneath),
+        Ok(BTreeMap::from([(
+            "hash.plex.direct".to_owned(),
+            BTreeSet::from([address("0.250.250.254")])
+        )]))
+    );
+}
+
+/// `*` stands only as a whole first label before a suffix of at least two labels.
+#[test]
+fn a_wildcard_anywhere_else_or_over_one_label_is_refused() {
+    for entry in [
+        "*.direct:443",
+        "*:443",
+        "a.*.plex.direct:443",
+        "**.plex.direct:443",
+        "*.*.plex.direct:443",
+        "*plex.direct:443",
+        "*.:443",
+    ] {
+        assert!(
+            through(entry).is_err_and(|why| why.contains("is not a name")),
+            "{entry}"
+        );
+    }
 }

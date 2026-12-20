@@ -1,6 +1,7 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
 
-use super::{judged, names, Asked, Passed, Verdict};
+use super::{judged, names, Askable, Asked, Passed, Verdict};
 
 /// The id every query passed on is drawn as in these tests, unlike any the tests ask under.
 const DRAWN: u16 = 0x5a5a;
@@ -29,8 +30,16 @@ fn forwarded(name: &str) -> Vec<u8> {
     query(DRAWN, 0x01, name, [0, 1, 0, 1])
 }
 
-fn stack() -> BTreeSet<String> {
-    names(Some("sonarr, Radarr.\nprowlarr")).unwrap_or_default()
+fn stack() -> Askable {
+    askable("sonarr, Radarr.\nprowlarr")
+}
+
+/// What a question may ask for where the fence is handed the names `said` and no suffix.
+fn askable(said: &str) -> Askable {
+    Askable {
+        names: names(Some(said)).unwrap_or_default(),
+        beneath: BTreeMap::new(),
+    }
 }
 
 fn judging(message: &[u8]) -> Verdict {
@@ -41,7 +50,7 @@ fn judging(message: &[u8]) -> Verdict {
 fn passed(verdict: Verdict) -> Option<Passed> {
     match verdict {
         Verdict::Passed(passed) => Some(passed),
-        Verdict::Refused(..) | Verdict::Dropped => None,
+        Verdict::Refused(..) | Verdict::Answered(_) | Verdict::Dropped => None,
     }
 }
 
@@ -49,7 +58,7 @@ fn passed(verdict: Verdict) -> Option<Passed> {
 fn refusal(verdict: Verdict) -> Option<Vec<u8>> {
     match verdict {
         Verdict::Refused(answer, _) => Some(answer),
-        Verdict::Passed(_) | Verdict::Dropped => None,
+        Verdict::Passed(_) | Verdict::Answered(_) | Verdict::Dropped => None,
     }
 }
 
@@ -75,7 +84,7 @@ fn resolved(query: &[u8]) -> Vec<u8> {
 #[test]
 fn names_are_read_past_commas_whitespace_case_and_a_trailing_dot() {
     assert_eq!(
-        stack(),
+        stack().names,
         BTreeSet::from([
             "sonarr".to_owned(),
             "radarr".to_owned(),
@@ -221,7 +230,7 @@ fn a_message_that_is_not_one_plain_question_is_refused_or_dropped() {
     let truncated = asking("sonarr");
     let cut = truncated.get(..truncated.len() - 2).unwrap_or_default();
     assert!(refusal(judging(cut)).is_some());
-    let dotted = names(Some("sonarr.lan")).unwrap_or_default();
+    let dotted = askable("sonarr.lan");
     let one_label = altered(asking("sonarr-lan"), 19, |_| b'.');
     assert!(refusal(judged(&one_label, &dotted, &mut || Some(DRAWN))).is_some());
     assert!(passed(judged(&asking("sonarr.lan"), &dotted, &mut || Some(DRAWN))).is_some());
@@ -246,7 +255,7 @@ fn only_the_question_read_is_passed_on_whatever_rides_beside_it() {
 fn asked_for(verdict: Verdict) -> Option<Asked> {
     match verdict {
         Verdict::Refused(_, asked) => Some(asked),
-        Verdict::Passed(_) | Verdict::Dropped => None,
+        Verdict::Passed(_) | Verdict::Answered(_) | Verdict::Dropped => None,
     }
 }
 
@@ -283,4 +292,97 @@ fn a_refused_question_says_what_it_asked_for() {
     assert_eq!(typed.and_then(|asked| asked.reported()), None);
     let undrawn = asked_for(judged(&asking("sonarr"), &stack(), &mut || None));
     assert_eq!(undrawn, Some(Asked::Handed));
+}
+
+/// The stack's names, and a suffix handed at one IPv4 and one IPv6 address, as a fence
+/// standing in for Plex's own names holds them.
+fn beneath_plex() -> Askable {
+    let addresses = ["0.250.250.254", "fd00::7"]
+        .iter()
+        .filter_map(|one| one.parse::<IpAddr>().ok())
+        .collect::<BTreeSet<_>>();
+    Askable {
+        beneath: BTreeMap::from([("hash.plex.direct".to_owned(), addresses)]),
+        ..stack()
+    }
+}
+
+/// The answer `verdict` is the fence's own, or nothing where it is not.
+fn answered(verdict: Verdict) -> Option<Vec<u8>> {
+    match verdict {
+        Verdict::Answered(answer) => Some(answer),
+        Verdict::Passed(_) | Verdict::Refused(..) | Verdict::Dropped => None,
+    }
+}
+
+/// A question for the address of a name one label beneath a handed suffix is answered by
+/// the fence itself, never passed on: under the id and question asked, as an answer of its
+/// own, with each address of the family asked for kept for 60 seconds.
+#[test]
+fn a_name_beneath_a_handed_suffix_is_answered_by_the_fence_with_its_addresses() {
+    let asked = query(0x1234, 0x01, "192-168-1-5.HASH.plex.direct", [0, 1, 0, 1]);
+    let answer = answered(judged(&asked, &beneath_plex(), &mut || None)).unwrap_or_default();
+    let mut expected = vec![0x12, 0x34, 0x85, 0x00, 0, 1, 0, 1, 0, 0, 0, 0];
+    expected.extend_from_slice(asked.get(12..).unwrap_or_default());
+    expected.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 0, 250, 250, 254]);
+    assert_eq!(answer, expected);
+
+    let six = query(0x1234, 0x00, "host.hash.plex.direct", [0, 28, 0, 1]);
+    let answer = answered(judged(&six, &beneath_plex(), &mut || None)).unwrap_or_default();
+    assert_eq!(
+        answer.get(..8),
+        Some([0x12, 0x34, 0x84, 0, 0, 1, 0, 1].as_slice())
+    );
+    let mut record = vec![0xc0, 12, 0, 28, 0, 1, 0, 0, 0, 60, 0, 16, 0xfd];
+    record.extend_from_slice(&[0; 14]);
+    record.push(7);
+    assert!(answer.ends_with(&record), "{answer:?}");
+}
+
+/// A suffix handed with no address of the family asked for answers with none, rather than
+/// refusing, so a resolver asking for both families takes the one it is given.
+#[test]
+fn a_name_beneath_a_suffix_with_no_address_of_its_family_is_answered_with_none() {
+    let only_v4 = Askable {
+        beneath: BTreeMap::from([(
+            "hash.plex.direct".to_owned(),
+            BTreeSet::from(["0.250.250.254"
+                .parse::<IpAddr>()
+                .unwrap_or(IpAddr::from([0; 4]))]),
+        )]),
+        ..stack()
+    };
+    let asked = query(0x1234, 0x01, "host.hash.plex.direct", [0, 28, 0, 1]);
+    let answer = answered(judged(&asked, &only_v4, &mut || None)).unwrap_or_default();
+    let mut expected = vec![0x12, 0x34, 0x85, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+    expected.extend_from_slice(asked.get(12..).unwrap_or_default());
+    assert_eq!(answer, expected);
+}
+
+/// Beneath a handed suffix only an address is answered: a question of any other type is
+/// refused and not reported. A name two labels down, or the suffix itself, is no name the
+/// fence was handed, so it is refused and reported.
+#[test]
+fn beneath_a_suffix_only_one_label_down_and_only_an_address_is_answered() {
+    let typed = query(0x1234, 0x01, "host.hash.plex.direct", [0, 65, 0, 1]);
+    assert_eq!(
+        asked_for(judged(&typed, &beneath_plex(), &mut || None)),
+        Some(Asked::Handed)
+    );
+    for unhanded in [
+        "two.labels.hash.plex.direct",
+        "hash.plex.direct",
+        "plex.direct",
+    ] {
+        assert_eq!(
+            asked_for(judged(&asking(unhanded), &beneath_plex(), &mut || None)),
+            Some(Asked::Unhanded(unhanded.to_owned()))
+        );
+    }
+    assert!(
+        passed(judged(&asking("sonarr"), &beneath_plex(), &mut || Some(
+            DRAWN
+        )))
+        .is_some()
+    );
 }

@@ -1,7 +1,8 @@
 //! The fence's own answer to the namespace's DNS questions, for a fence holding its service
 //! inside the stack: it listens where the rules send every question asked of the engine's
 //! resolver, passes on only those [`crate::names::judged`] passes, over sockets carrying
-//! [`MARK`] so the rules let them reach the resolver itself, and answers every other refused.
+//! [`MARK`] so the rules let them reach the resolver itself, answers those it answers itself,
+//! and answers every other refused.
 
 use std::collections::BTreeSet;
 use std::convert::Infallible;
@@ -12,7 +13,7 @@ use std::time::Duration;
 
 use socket2::{Domain, Protocol, Socket, Type};
 
-use crate::names::{drawn, judged, Asked, Verdict};
+use crate::names::{drawn, judged, Askable, Asked, Verdict};
 
 /// The port on the namespace's loopback the fence answers on.
 pub const PORT: u16 = 53530;
@@ -73,17 +74,13 @@ struct Upstream {
 }
 
 /// Answer the namespace's questions asked at `at` for as long as the fence runs, where
-/// `names` are the names a question may ask for, writing each refusal the log reports
-/// through `report`.
+/// `askable` is what a question may ask for, writing each refusal the log reports through
+/// `report`.
 ///
 /// # Errors
 ///
 /// Where the fence cannot listen at `at`, or can no longer read a question there.
-pub fn answering(
-    at: SocketAddr,
-    names: BTreeSet<String>,
-    report: &Report,
-) -> std::io::Result<Infallible> {
+pub fn answering(at: SocketAddr, askable: Askable, report: &Report) -> std::io::Result<Infallible> {
     let datagrams = UdpSocket::bind(at)?;
     let streams = TcpListener::bind(at)?;
     served(
@@ -93,13 +90,13 @@ pub fn answering(
             at: RESOLVER,
             mark: Some(MARK),
         },
-        names,
+        askable,
         report,
     )
 }
 
 /// Answer each question asked on `datagrams` and over `streams`, passing on to `upstream`
-/// those `names` allow and writing each refusal the log reports through `report`, for as
+/// those `names` allow, answering those it answers itself, and writing each refusal the log reports through `report`, for as
 /// long as the sockets last.
 ///
 /// # Errors
@@ -109,7 +106,7 @@ fn served(
     datagrams: UdpSocket,
     streams: TcpListener,
     upstream: Upstream,
-    names: BTreeSet<String>,
+    names: Askable,
     report: &Report,
 ) -> std::io::Result<Infallible> {
     let names = Arc::new(names);
@@ -144,12 +141,13 @@ fn served(
 /// reports is written through `report`.
 fn answered(
     asked: &[u8],
-    names: &BTreeSet<String>,
+    names: &Askable,
     pass: &dyn Fn(&[u8]) -> Option<Vec<u8>>,
     report: Option<&Reporting>,
 ) -> Option<Vec<u8>> {
     match judged(asked, names, &mut drawn) {
         Verdict::Passed(passed) => pass(&passed.query).and_then(|answer| passed.answered(&answer)),
+        Verdict::Answered(answer) => Some(answer),
         Verdict::Refused(answer, refused) => {
             if let Some(report) = report {
                 report.report(&refused);
@@ -165,7 +163,7 @@ fn answered(
 /// `report`.
 fn streamed(
     mut stream: TcpStream,
-    names: &BTreeSet<String>,
+    names: &Askable,
     upstream: Upstream,
     report: Option<&Reporting>,
 ) -> Option<()> {

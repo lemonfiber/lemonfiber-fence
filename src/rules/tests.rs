@@ -1,6 +1,8 @@
-use std::net::IpAddr;
+use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr};
 
-use super::{host_addresses, networks, ruleset, within, Network, PROBE, TABLE};
+use super::{host_addresses, networks, ruleset, within, Network, Reported, PROBE, TABLE};
+use crate::discovery::Discovery;
 use crate::passes::Pass;
 
 /// The ruleset `fence stack` held a service inside the stack's networks to before it could
@@ -476,6 +478,28 @@ fn two_networks() -> [Network; 2] {
     ]
 }
 
+/// No discovery dropped.
+const NONE_DROPPED: Discovery = Discovery {
+    udp: BTreeSet::new(),
+    igmp: BTreeSet::new(),
+};
+
+/// What a fence reporting its refusals holds: `passes`, and `discovery` dropped.
+fn reported<'a>(passes: &'a [Pass], discovery: &'a Discovery) -> Reported<'a> {
+    Reported { passes, discovery }
+}
+
+/// Plex's discovery: SSDP and the `HDHomeRun` broadcast, and IGMP for the SSDP group.
+fn plex() -> Discovery {
+    Discovery {
+        udp: BTreeSet::from([
+            (Ipv4Addr::new(239, 255, 255, 250), 1900),
+            (Ipv4Addr::BROADCAST, 65001),
+        ]),
+        igmp: BTreeSet::from([Ipv4Addr::new(224, 0, 0, 22)]),
+    }
+}
+
 fn pass(address: &str, asked: u16, answered: u16) -> Pass {
     Pass {
         address: address.parse().unwrap_or(IpAddr::from([0, 0, 0, 0])),
@@ -493,7 +517,8 @@ fn inside_the_stack_without_reporting_the_ruleset_is_unchanged_byte_for_byte() {
 }
 
 /// Reporting changes nothing but this: every refusal goes through the chain logging it,
-/// the let-through's sets and its rules are added, and a carried port is sent on first.
+/// the let-through's and the discovery's sets and their rules are added, and a carried port
+/// is sent on first.
 #[test]
 fn reporting_adds_the_let_through_and_the_log_and_changes_nothing_else() {
     let hosts = addresses(&["192.168.1.20", "2001:db8::7"]);
@@ -502,7 +527,12 @@ fn reporting_adds_the_let_through_and_the_log_and_changes_nothing_else() {
         pass("0.250.250.254", 443, 41235),
         pass("fd00::7", 443, 41236),
     ];
-    let rules = within(TABLE, &two_networks(), &hosts, Some(&passes));
+    let rules = within(
+        TABLE,
+        &two_networks(),
+        &hosts,
+        Some(reported(&passes, &plex())),
+    );
     let sets = "\tset passes_v4 {\n\
                 \t\ttype ipv4_addr . inet_service\n\
                 \t\telements = { 172.17.0.1 . 8080, 0.250.250.254 . 41235 }\n\
@@ -510,9 +540,21 @@ fn reporting_adds_the_let_through_and_the_log_and_changes_nothing_else() {
                 \tset passes_v6 {\n\
                 \t\ttype ipv6_addr . inet_service\n\
                 \t\telements = { fd00::7 . 41236 }\n\
+                \t}\n\
+                \tset discovery_udp {\n\
+                \t\ttype ipv4_addr . inet_service\n\
+                \t\telements = { 239.255.255.250 . 1900, 255.255.255.255 . 65001 }\n\
+                \t}\n\
+                \tset discovery_igmp {\n\
+                \t\ttype ipv4_addr\n\
+                \t\tflags interval\n\
+                \t\tauto-merge\n\
+                \t\telements = { 224.0.0.22 }\n\
                 \t}\n";
     let passing = "\t\tfib daddr type unicast ip daddr . tcp dport @passes_v4 accept\n\
-                   \t\tfib daddr type unicast ip6 daddr . tcp dport @passes_v6 accept\n";
+                   \t\tfib daddr type unicast ip6 daddr . tcp dport @passes_v6 accept\n\
+                   \t\tip daddr . udp dport @discovery_udp drop\n\
+                   \t\tip protocol igmp ip daddr @discovery_igmp drop\n";
     let chains = "\tchain refused {\n\
                   \t\tct state new log group 19526 snaplen 128 queue-threshold 1\n\
                   \t\treject\n\
@@ -543,7 +585,7 @@ fn the_let_through_passes_one_host_ahead_of_every_refusal_and_after_the_resolver
         TABLE,
         &two_networks(),
         &[],
-        Some(&[pass("172.17.0.1", 8080, 8080)]),
+        Some(reported(&[pass("172.17.0.1", 8080, 8080)], &NONE_DROPPED)),
     );
     let resolver = rules.find("ct original proto-dst 53 accept");
     let passes = rules.find("fib daddr type unicast ip daddr . tcp dport @passes_v4 accept");
@@ -557,13 +599,28 @@ fn the_let_through_passes_one_host_ahead_of_every_refusal_and_after_the_resolver
     assert!(!output.contains("\treject"), "{rules}");
 }
 
-/// Reporting with no let-through holds its sets and the carrying chain empty, so the
-/// health check reads one shape.
+/// Reporting with no let-through and no discovery holds its sets and the carrying chain
+/// empty, so the health check reads one shape.
 #[test]
 fn reporting_without_a_let_through_holds_its_sets_empty() {
-    let rules = within(TABLE, &two_networks(), &[], Some(&[]));
+    let rules = within(
+        TABLE,
+        &two_networks(),
+        &[],
+        Some(reported(&[], &NONE_DROPPED)),
+    );
     assert!(
         rules.contains("\tset passes_v4 {\n\t\ttype ipv4_addr . inet_service\n\t}\n"),
+        "{rules}"
+    );
+    assert!(
+        rules.contains("\tset discovery_udp {\n\t\ttype ipv4_addr . inet_service\n\t}\n"),
+        "{rules}"
+    );
+    assert!(
+        rules.contains(
+            "\tset discovery_igmp {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\tauto-merge\n\t}\n"
+        ),
         "{rules}"
     );
     assert!(
@@ -572,4 +629,30 @@ fn reporting_without_a_let_through_holds_its_sets_empty() {
         ),
         "{rules}"
     );
+}
+
+/// The discovery a service declares is dropped ahead of every refusal, and so never reaches
+/// the chain logging refusals, while every other multicast or broadcast address is still
+/// refused there: a declared SSDP search is dropped, an undeclared mDNS question is
+/// refused and reported.
+#[test]
+fn declared_discovery_is_dropped_ahead_of_every_refusal_and_nothing_else_is() {
+    let rules = within(TABLE, &two_networks(), &[], Some(reported(&[], &plex())));
+    let dropped_udp = rules.find("\t\tip daddr . udp dport @discovery_udp drop\n");
+    let dropped_igmp = rules.find("\t\tip protocol igmp ip daddr @discovery_igmp drop\n");
+    let barred = rules.find("ip daddr @barred_v4 goto refused");
+    let shared = rules.find("fib daddr type { broadcast, multicast, anycast } goto refused");
+    assert!(
+        dropped_udp.is_some() && dropped_udp < dropped_igmp && dropped_igmp < barred,
+        "{rules}"
+    );
+    assert!(barred < shared, "{rules}");
+    assert!(
+        rules.contains("elements = { 239.255.255.250 . 1900, 255.255.255.255 . 65001 }"),
+        "{rules}"
+    );
+    assert!(!rules.contains("224.0.0.251"), "{rules}");
+    assert_eq!(rules.matches(" drop\n").count(), 2, "{rules}");
+    let output = rules.split("\tchain refused").next().unwrap_or_default();
+    assert!(!output.contains("log group"), "{rules}");
 }

@@ -4,6 +4,11 @@
 //! to that address does. A third field carries a connection on the named port to the same
 //! address on another port, so whatever answers there need not hold the port asked for.
 //!
+//! A name may be `*.` followed by a suffix of at least two labels, looked up in the hosts
+//! file as it is written. It stands for every name one label beneath that suffix, which the
+//! fence answers a question for itself with the address the hosts file gives it, so a
+//! service reaching a name it makes from its own address reaches the stand-in for it.
+//!
 //! A let-through reaches only an address a network gives itself: a private, shared or
 //! unique-local address, or one of the "this network" range but its first. A public
 //! address, loopback, link-local, multicast, broadcast and every IPv6 address carrying an
@@ -32,6 +37,13 @@ const LONGEST_NAME: usize = 253;
 
 /// The longest label of a name, in characters.
 const LONGEST_LABEL: usize = 63;
+
+/// What a name standing for every name one label beneath a suffix begins with.
+const WILDCARD: &str = "*.";
+
+/// The fewest labels a suffix a name stands beneath holds, so none stands for every name
+/// under a top-level domain.
+const FEWEST_SUFFIX_LABELS: usize = 2;
 
 /// The IPv4 ranges a let-through may reach: "this network", private and shared.
 const REACHED_V4: [(Ipv4Addr, u8); 5] = [
@@ -69,8 +81,11 @@ impl Pass {
 pub struct LetThrough {
     /// Each address and port a new TCP connection passes to.
     pub passes: Vec<Pass>,
-    /// Each name it was handed, lowercase.
+    /// Each name it was handed, lowercase, but those standing beneath a suffix.
     pub names: BTreeSet<String>,
+    /// Each suffix it was handed a name standing beneath, lowercase, and the addresses the
+    /// hosts file gives that name.
+    pub beneath: BTreeMap<String, BTreeSet<IpAddr>>,
 }
 
 /// The let-through read from `said`, each name looked up in the hosts file `hosts` reads;
@@ -97,6 +112,7 @@ pub fn passes(
     let file = hosts()?;
     let mut held: BTreeMap<(IpAddr, u16), u16> = BTreeMap::new();
     let mut names = BTreeSet::new();
+    let mut beneath = BTreeMap::new();
     for entry in entries {
         let (name, asked, answered) = entry_of(entry).ok_or_else(|| {
             format!(
@@ -104,8 +120,17 @@ pub fn passes(
                  after a third `:`"
             )
         })?;
-        names.insert(name.to_ascii_lowercase());
-        for address in given(&file, name)? {
+        let addresses = given(&file, name)?;
+        let lowercase = name.to_ascii_lowercase();
+        match lowercase.strip_prefix(WILDCARD) {
+            Some(suffix) => {
+                beneath.insert(suffix.to_owned(), addresses.clone());
+            }
+            None => {
+                names.insert(lowercase);
+            }
+        }
+        for address in addresses {
             if !reachable(address) {
                 return Err(format!(
                     "{HOSTS} gives {name} the address {address}, which a let-through cannot \
@@ -130,7 +155,11 @@ pub fn passes(
             answered,
         })
         .collect();
-    Ok(LetThrough { passes, names })
+    Ok(LetThrough {
+        passes,
+        names,
+        beneath,
+    })
 }
 
 /// `entry` as a name, its port and the port it is carried to, which is its port where
@@ -146,14 +175,22 @@ fn entry_of(entry: &str) -> Option<(&str, u16, u16)> {
 }
 
 /// `written` as a port: decimal digits with no leading zero, from 1 to 65535.
-fn port(written: &str) -> Option<u16> {
+pub(crate) fn port(written: &str) -> Option<u16> {
     let digits = !written.is_empty() && written.bytes().all(|one| one.is_ascii_digit());
     let plain = digits && !written.starts_with('0');
     plain.then(|| written.parse().ok()).flatten()
 }
 
-/// Whether `name` is a host name: labels of letters, digits and hyphens, joined by dots.
+/// Whether `name` is a host name, or `*.` followed by a host name of at least two labels.
 fn named(name: &str) -> bool {
+    match name.strip_prefix(WILDCARD) {
+        Some(suffix) => hosted(suffix) && suffix.split('.').count() >= FEWEST_SUFFIX_LABELS,
+        None => hosted(name),
+    }
+}
+
+/// Whether `name` is a host name: labels of letters, digits and hyphens, joined by dots.
+fn hosted(name: &str) -> bool {
     name.len() <= LONGEST_NAME
         && name.split('.').all(|label| {
             (1..=LONGEST_LABEL).contains(&label.len())
