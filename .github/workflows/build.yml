@@ -367,6 +367,87 @@ jobs:
               exit 1
             fi
           done
+      - name: Reporting, drops exactly its declared discovery and answers the names beneath its suffix
+        run: |
+          set -euo pipefail
+          for case in "unreported udp:239.255.255.250:1900" "refusals udp:239.1.1.1:1900" \
+            "refusals igmp:255.255.255.255" "refusals udp:239.255.255.250:0"; do
+            reported=${case%% *}
+            discovery=${case#* }
+            if [ "$reported" = unreported ]; then
+              reported=
+            fi
+            code=0
+            docker run --rm --network none --cap-drop ALL --cap-add NET_ADMIN \
+              -e LEMONFIBER_FENCE_HOST_ADDRESSES=203.0.113.9 \
+              -e LEMONFIBER_FENCE_NETWORKS=172.30.10.0/24=172.30.10.1 -e LEMONFIBER_FENCE_NAMES=peer \
+              ${reported:+-e LEMONFIBER_FENCE_REPORTED=$reported} \
+              -e "LEMONFIBER_FENCE_DISCOVERY=${discovery}" fence:check stack || code=$?
+            if [ "$code" -ne 2 ]; then
+              echo "::error::with the discovery ${discovery} and reporting '${reported}', the fence exited ${code} rather than refusing to start"
+              exit 1
+            fi
+          done
+          python3 -m http.server 18082 --bind 0.0.0.0 >/dev/null 2>&1 &
+          docker network create --subnet 172.30.10.0/24 --gateway 172.30.10.1 fence-discovery >/dev/null
+          docker run -d --name fence-discovery --network fence-discovery --read-only \
+            --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges --dns-search . \
+            --add-host '*.hash.plex.direct:host-gateway' \
+            -e LEMONFIBER_FENCE_HOST_ADDRESSES=203.0.113.9 \
+            -e LEMONFIBER_FENCE_NETWORKS=172.30.10.0/24=172.30.10.1 \
+            -e LEMONFIBER_FENCE_NAMES=fence-discovery-peer \
+            -e LEMONFIBER_FENCE_REPORTED=refusals \
+            -e 'LEMONFIBER_FENCE_PASSES=*.hash.plex.direct:443:18082' \
+            -e 'LEMONFIBER_FENCE_DISCOVERY=udp:239.255.255.250:1900,udp:255.255.255.255:65001,igmp:224.0.0.22' \
+            fence:check stack
+          healthy=no
+          for _ in $(seq 1 20); do
+            if docker exec fence-discovery /usr/local/bin/fence health; then
+              healthy=yes
+              break
+            fi
+            sleep 1
+          done
+          if [ "$healthy" != yes ]; then
+            docker logs fence-discovery
+            echo "::error::the fence dropping discovery did not report its rules in force"
+            exit 1
+          fi
+          gateway=$(docker exec fence-discovery awk '$2 == "*.hash.plex.direct" { print $1 }' /etc/hosts)
+          docker run --rm --network container:fence-discovery --cap-drop ALL -e "GATEWAY=${gateway}" \
+            --entrypoint /bin/sh fence:check -c '
+              failed=0
+              if ! nslookup 192-168-1-5.hash.plex.direct 2>/dev/null | grep -qF "$GATEWAY"; then
+                echo "::error::a name beneath the suffix was not answered with the address its hosts line gives"
+                failed=1
+              fi
+              if ! nc -z -w 2 192-168-1-5.hash.plex.direct 443; then
+                echo "::error::a name beneath the suffix was not reached on its port"
+                failed=1
+              fi
+              nslookup a.b.hash.plex.direct >/dev/null 2>&1 || true
+              echo M-SEARCH | nc -u -w 1 239.255.255.250 1900 || true
+              echo query | nc -u -w 1 224.0.0.251 5353 || true
+              exit "$failed"'
+          sleep 1
+          logged=$(docker logs fence-discovery 2>&1)
+          echo "$logged"
+          for line in "fence: refused question a.b.hash.plex.direct" "fence: refused connection 224.0.0.251 5353"; do
+            if ! grep -qxF "$line" <<<"$logged"; then
+              echo "::error::the refusal log lacks '${line}'"
+              exit 1
+            fi
+          done
+          if grep -F "239.255.255.250" <<<"$logged"; then
+            echo "::error::declared discovery was reported refused"
+            exit 1
+          fi
+          if grep -E "^fence: refused (question 192-168-1-5|connection ${gateway//./\\.} 443$)" <<<"$logged"; then
+            echo "::error::a name beneath the suffix, or the connection let through to it, was reported refused"
+            exit 1
+          fi
+          docker rm -fv fence-discovery >/dev/null
+          docker network rm fence-discovery >/dev/null
       - name: Answers the host's own addresses on the host's network, holding no capability
         run: |
           set -euo pipefail
