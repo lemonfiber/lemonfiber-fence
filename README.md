@@ -58,7 +58,7 @@ gives `host.docker.internal` that one IPv4 address, and only where the address i
 `10.0.0.0/8`, `100.64.0.0/10`, `172.16.0.0/12`, `192.168.0.0/16`, or `0.0.0.0/8` but its first.
 Otherwise it stays closed, holds every other rule, and says why on standard error.
 
-Run as `fence wait <port> <program> <argument>…`, it guards nothing and starts a program late.
+Run as `fence wait <port> <resolver> <program> <argument>…`, it guards nothing and starts a program late.
 lemonfiber writes it ahead of the start of a service that runs inside another's network, such as
 a torrent client behind a VPN, because after a restart of its own the engine starts the two at
 once. It waits until the guard answers on that port, or on none where `-` is given, and until the
@@ -70,6 +70,11 @@ user, environment and capabilities. Where the network is not held within 60 seco
 nothing, says why on standard error and exits with 1. An interface with an IPv6 address the
 kernel is still trying out counts as one that has it, so it has to be refused as well. Told to
 stop while it waits, it ends at once.
+
+A guard may end on rules it reads from a file, the last of them refusing the engine's own
+resolver at `127.0.0.11`, which asks from the machine itself. Where `<resolver>` is
+`no-resolver`, that refusal is waited for as well; `-` says the guard has no such rule. Run as
+`fence resolver`, it says the same of the network it is in: `refused`, or `open` and why.
 
 lemonfiber hands it to those services in a volume the engine fills from `/lemonfiber` in this
 image. Run as `fence program` with that volume mounted there, it prints `held` where the volume

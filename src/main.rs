@@ -24,7 +24,9 @@
 //! port, sends nothing, and prints `reached`, or `unreached` and why. Run as `fence
 //! program`, it prints `held` where the volume mounted at `/lemonfiber` holds this very
 //! program and why not where it does not. Run as `fence
-//! wait <port> <program> <argument>…`, it waits until the network it was started in refuses
+//! resolver`, it prints `refused` where the rules of its network refuse the engine's own
+//! resolver, and `open` and why where they do not. Run as `fence
+//! wait <port> <resolver> <program> <argument>…`, it waits until the network it was started in refuses
 //! everything its guard does not carry, and becomes the program. Run as `fence
 //! render-group`, it prints the id of the group owning the host's
 //! render devices, or nothing where there are none, and installs nothing. Run as `fence
@@ -102,6 +104,16 @@ fn main() -> ExitCode {
                 .map_err(|why| format!("this program cannot be found: {why}"))
                 .and_then(|here| waiting::whole(&here, std::path::Path::new(waiting::PROGRAM))),
         ),
+        Some("resolver") => match waiting::resolver() {
+            Ok(()) => {
+                println!("{}", waiting::REFUSED);
+                ExitCode::SUCCESS
+            }
+            Err(why) => {
+                println!("open: {why}");
+                ExitCode::FAILURE
+            }
+        },
         Some("wait") => wait(&std::env::args().skip(2).collect::<Vec<_>>()),
         Some("render-group") => match render_group::asked(&render_group::listed) {
             Ok(group) => {
@@ -141,7 +153,7 @@ fn main() -> ExitCode {
             eprintln!(
                 "fence: {other:?} is not a command; run it with none, with `stack`, with \
                  `health`, with `nftables`, with `addresses`, with `gateway`, with \
-                 `reach`, with `program`, with `wait`, with `render-group` or with `ask`"
+                 `reach`, with `program`, with `resolver`, with `wait`, with `render-group` or with `ask`"
             );
             ExitCode::from(2)
         }

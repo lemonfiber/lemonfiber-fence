@@ -1,12 +1,16 @@
 //! Holding a program back until the network it was started in refuses everything its guard
 //! does not carry, whoever started the two.
 //!
-//! lemonfiber writes `fence wait <port> <program> <argument>…` ahead of the start of each
+//! lemonfiber writes `fence wait <port> <resolver> <program> <argument>…` ahead of the start of each
 //! service that runs inside another's network. It takes nobody's word that the guard is up:
 //! it asks the guard's own port, where one is named, and then asks the kernel, by sending one
 //! byte to an address nothing has out of each of the namespace's own Ethernet interfaces.
 //! Only rules in this namespace make the kernel refuse that, and only the guard may set any.
 //! The byte is given one hop, so one that is not refused ends on this machine.
+//!
+//! A guard may end on rules it reads from a file, the last of them refusing the engine's own
+//! resolver, which asks from the machine itself and so past every rule on an interface. Where
+//! lemonfiber says the guard does, that refusal is waited for as well.
 //!
 //! An interface with an IPv6 address the kernel is still trying out has to be refused as any
 //! other: the address comes into use a moment later, and so would the way out.
@@ -15,7 +19,7 @@
 //! environment and its capabilities.
 
 use std::io::IoSlice;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
@@ -45,6 +49,18 @@ pub const PROGRAM: &str = "/lemonfiber/fence";
 /// What the port is named where the guard answers on none.
 const PORTLESS: &str = "-";
 
+/// What says the guard ends by refusing the engine's own resolver.
+const CLOSED: &str = "no-resolver";
+
+/// What says it does not.
+const OPEN: &str = "-";
+
+/// The engine's own resolver, as a container reaches it.
+const RESOLVER: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 11), 53);
+
+/// What [`resolver`] answers where it is refused, and where it is not.
+pub const REFUSED: &str = "refused";
+
 /// The kind the kernel gives an Ethernet interface, which leads out of the namespace without
 /// a tunnel.
 const ETHERNET: u32 = 1;
@@ -68,6 +84,8 @@ const ANSWERS: Duration = Duration::from_secs(1);
 pub struct Held {
     /// The guard's own port, where it answers on one.
     port: Option<u16>,
+    /// Whether the guard ends by refusing the engine's own resolver.
+    resolver: bool,
     /// The program.
     pub program: String,
     /// Its arguments.
@@ -78,18 +96,29 @@ pub struct Held {
 ///
 /// # Errors
 ///
-/// Where it names no port or `-`, or no program.
+/// Where it names no port or `-`, not whether the resolver is refused, or no program.
 pub fn named(given: &[String]) -> Result<Held, String> {
-    let wanted = || "a port from 1 to 65535 or `-`, and the program to start, are named".to_owned();
-    let [port, program, arguments @ ..] = given else {
+    let wanted = || {
+        format!(
+            "a port from 1 to 65535 or `{PORTLESS}`, `{CLOSED}` or `{OPEN}`, and the program to \
+             start are named"
+        )
+    };
+    let [port, resolver, program, arguments @ ..] = given else {
         return Err(wanted());
     };
     let port = match port.as_str() {
         PORTLESS => None,
         said => Some(crate::passes::port(said).ok_or_else(wanted)?),
     };
+    let resolver = match resolver.as_str() {
+        CLOSED => true,
+        OPEN => false,
+        _ => return Err(wanted()),
+    };
     Ok(Held {
         port,
+        resolver,
         program: program.clone(),
         arguments: arguments.to_vec(),
     })
@@ -249,6 +278,9 @@ pub fn look(held: &Held, listed: &Path) -> Result<(), String> {
         TcpStream::connect_timeout(&at, ANSWERS)
             .map_err(|why| format!("nothing answers on port {port} yet: {why}"))?;
     }
+    if held.resolver {
+        resolver().map_err(|why| format!("the engine's own resolver is not refused yet: {why}"))?;
+    }
     let mut asked = Vec::new();
     for (name, index) in ethernet(listed)? {
         for at in [
@@ -265,6 +297,31 @@ pub fn look(held: &Held, listed: &Path) -> Result<(), String> {
         }
     }
     judged(&asked)
+}
+
+/// Whether rules in this network refuse the engine's own resolver, asked by sending it a byte.
+///
+/// # Errors
+///
+/// What became of the byte, where they do not.
+pub fn resolver() -> Result<(), String> {
+    refused_at(RESOLVER)
+}
+
+/// Whether rules in this network refuse a byte sent to `at`.
+///
+/// # Errors
+///
+/// What became of it, where they do not.
+fn refused_at(at: SocketAddrV4) -> Result<(), String> {
+    let sent = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+        .and_then(|socket| socket.send_to(&[0], at))
+        .map_err(|why| (why.raw_os_error().map(Errno::from_raw), why));
+    match sent {
+        Err((Some(Errno::EPERM), _)) => Ok(()),
+        Err((_, why)) => Err(why.to_string()),
+        Ok(_) => Err("it was let go".to_owned()),
+    }
 }
 
 /// Each Ethernet interface listed at `listed`, by name, with its number.

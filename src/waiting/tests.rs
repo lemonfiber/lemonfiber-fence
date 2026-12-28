@@ -7,8 +7,8 @@ use nix::errno::Errno;
 use nix::sys::signal::{raise, SigSet, Signal};
 
 use super::{
-    addressed, ethernet, handed_back, judged, kept, listening, look, named, told, until, whole,
-    Asked, Held, Sent, Unstarted,
+    addressed, ethernet, handed_back, judged, kept, listening, look, named, refused_at, told,
+    until, whole, Asked, Held, Sent, Unstarted,
 };
 
 fn given(words: &[&str]) -> Vec<String> {
@@ -45,27 +45,30 @@ impl Drop for Listed {
 #[test]
 fn the_guards_port_and_the_program_are_named() {
     assert_eq!(
-        named(&given(&["8000", "/init", "", "--flag"])),
+        named(&given(&["8000", "no-resolver", "/init", "", "--flag"])),
         Ok(Held {
             port: Some(8000),
+            resolver: true,
             program: "/init".to_owned(),
             arguments: given(&["", "--flag"]),
         })
     );
     assert_eq!(
-        named(&given(&["-", "serve"])),
+        named(&given(&["-", "-", "serve"])),
         Ok(Held {
             port: None,
+            resolver: false,
             program: "serve".to_owned(),
             arguments: Vec::new(),
         })
     );
     for wrong in [
         &[][..],
-        &["8000"],
-        &["0", "/init"],
-        &["", "/init"],
-        &["/init", "-"],
+        &["8000", "-"],
+        &["8000", "/init", "serve"],
+        &["0", "-", "/init"],
+        &["", "-", "/init"],
+        &["/init", "-", "-"],
     ] {
         assert!(named(&given(wrong)).is_err(), "{wrong:?}");
     }
@@ -189,7 +192,7 @@ fn a_guard_that_answers_is_not_yet_a_network_that_is_held() -> std::io::Result<(
     let listed = Listed::of("none", &[("lo", "772\n", "1\n")])?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let port = listener.local_addr()?.port();
-    let held = named(&given(&[&port.to_string(), "/init"])).map_err(std::io::Error::other)?;
+    let held = named(&given(&[&port.to_string(), "-", "/init"])).map_err(std::io::Error::other)?;
     assert_eq!(
         look(&held, listed.at()),
         Err("the network has no interface whose way out is refused".to_owned())
@@ -197,6 +200,49 @@ fn a_guard_that_answers_is_not_yet_a_network_that_is_held() -> std::io::Result<(
     drop(listener);
     assert!(look(&held, listed.at())
         .is_err_and(|why| why.starts_with(&format!("nothing answers on port {port} yet: "))));
+    Ok(())
+}
+
+/// An interface nothing refuses is one a program waits for, over IPv4 and IPv6: here
+/// loopback, listed as if it led out.
+#[test]
+fn a_way_out_nothing_refuses_holds_the_program_back() -> std::io::Result<()> {
+    let index = std::fs::read_to_string("/sys/class/net/lo/ifindex")?;
+    let listed = Listed::of("open", &[("lo", "1\n", &index)])?;
+    let held = named(&given(&["-", "-", "/init"])).map_err(std::io::Error::other)?;
+    assert_eq!(
+        look(&held, listed.at()),
+        Err("the way out of lo over IPv4 is not refused yet".to_owned())
+    );
+    Ok(())
+}
+
+/// A resolver nothing refuses holds back only the program whose guard is said to end by
+/// refusing it, and is told from one that is.
+#[test]
+fn a_resolver_that_is_not_refused_yet_is_waited_for_where_the_guard_refuses_it(
+) -> std::io::Result<()> {
+    let listed = Listed::of("resolver", &[])?;
+    for (word, why) in [
+        (
+            "no-resolver",
+            "the engine's own resolver is not refused yet: ",
+        ),
+        ("-", "the network has no interface"),
+    ] {
+        let held = named(&given(&["-", word, "/init"])).map_err(std::io::Error::other)?;
+        assert!(
+            look(&held, listed.at()).is_err_and(|said| said.starts_with(why)),
+            "{word}"
+        );
+    }
+    let listener = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let std::net::SocketAddr::V4(at) = listener.local_addr()? else {
+        return Ok(());
+    };
+    assert_eq!(refused_at(at), Err("it was let go".to_owned()));
+    let nowhere = std::net::SocketAddrV4::new(Ipv4Addr::BROADCAST, 53);
+    assert!(refused_at(nowhere).is_err());
     Ok(())
 }
 

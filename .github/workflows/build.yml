@@ -147,7 +147,7 @@ jobs:
           for user in 0:0 1000:1000; do
             said=$(docker run --rm --network container:fence-check --cap-drop ALL --read-only \
               --user "$user" --security-opt no-new-privileges --entrypoint /usr/local/bin/fence \
-              fence:check wait - /bin/sh -c 'echo "$(id -u):$(id -g) $$ $1"' sh "two words")
+              fence:check wait - - /bin/sh -c 'echo "$(id -u):$(id -g) $$ $1"' sh "two words")
             if [ "$said" != "$user 1 two words" ]; then
               echo "::error::behind the rules the program said '${said}', not '${user} 1 two words'"
               exit 1
@@ -155,7 +155,7 @@ jobs:
           done
           code=0
           docker run --rm --network container:fence-check --cap-drop ALL \
-            --entrypoint /usr/local/bin/fence fence:check wait - /bin/sh -c 'exit 7' || code=$?
+            --entrypoint /usr/local/bin/fence fence:check wait - - /bin/sh -c 'exit 7' || code=$?
           if [ "$code" -ne 7 ]; then
             echo "::error::the program's own exit was ${code}, not 7"
             exit 1
@@ -170,12 +170,12 @@ jobs:
             [ $(( $(date +%s) - began )) -lt 8 ]
           }
           docker run -d --name fence-waiting --network fence-check --cap-drop ALL \
-            --entrypoint /usr/local/bin/fence fence:check wait - /bin/echo started >/dev/null
+            --entrypoint /usr/local/bin/fence fence:check wait - - /bin/echo started >/dev/null
           sleep 2
           stopped fence-waiting || { echo "::error::a waiting program had to be killed"; exit 1; }
           [ -z "$(docker logs fence-waiting)" ] || { echo "::error::it was started"; exit 1; }
           docker run -d --name fence-running --network container:fence-check --cap-drop ALL \
-            --entrypoint /usr/local/bin/fence fence:check wait - \
+            --entrypoint /usr/local/bin/fence fence:check wait - - \
             /bin/sh -c 'trap "exit 9" TERM; while true; do sleep 1; done' >/dev/null
           sleep 3
           stopped fence-running || { echo "::error::the program had to be killed"; exit 1; }
@@ -197,7 +197,7 @@ jobs:
           drop='nft add table inet g; nft "add chain inet g o { type filter hook output priority 0; policy accept; }"'
           waiting() {
             docker run --rm --network "container:$1" --cap-drop ALL \
-              --entrypoint /usr/local/bin/fence fence:check wait - /bin/date +%s
+              --entrypoint /usr/local/bin/fence fence:check wait - - /bin/date +%s
           }
           guard six-late fence-six "$drop; nft add rule inet g o meta nfproto ipv4 oif != lo drop; sleep 6; \
             date +%s > /closed; nft add rule inet g o meta nfproto ipv6 oif != lo drop; sleep 600"
@@ -221,6 +221,28 @@ jobs:
           waiting six-inside || { echo "::error::a network with no way out held it back"; exit 1; }
           docker rm -fv six-late six-trying six-inside >/dev/null
           docker network rm fence-six fence-in >/dev/null
+      # A guard that closes its interface first and refuses the engine's own resolver five
+      # seconds later, as one does that reads its last rules from a file.
+      - name: A guard's last rule is waited for where it is said to have one
+        run: |
+          set -euo pipefail
+          docker run -d --name last-late --network fence-check --cap-drop ALL --cap-add NET_ADMIN \
+            --entrypoint /bin/sh fence:check -c '
+              nft add table inet g
+              nft "add chain inet g o { type filter hook output priority 0; policy accept; }"
+              nft add rule inet g o oifname != lo drop
+              sleep 5; date +%s > /closed
+              nft add rule inet g o ip daddr 127.0.0.11 drop; sleep 600' >/dev/null
+          inside() { docker run --rm --network container:last-late --cap-drop ALL \
+            --entrypoint /usr/local/bin/fence fence:check "$@"; }
+          if said=$(inside resolver); then echo "::error::an open resolver answered '${said}'"; exit 1; fi
+          early=$(inside wait - - /bin/date +%s)
+          started=$(inside wait - no-resolver /bin/date +%s); closed=$(docker exec last-late cat /closed)
+          echo "without the word ${early}, with it ${started}, closed at ${closed}"
+          [ "$early" -lt "$closed" ] || { echo "::error::the guard was not late, so nothing is shown"; exit 1; }
+          [ "$started" -ge "$closed" ] || { echo "::error::it started before the last rule"; exit 1; }
+          said=$(inside resolver); [ "$said" = refused ] || { echo "::error::it answered '${said}'"; exit 1; }
+          docker rm -fv last-late >/dev/null
       - name: A volume filled from the image holds the program, and half of it is told apart
         run: |
           set -euo pipefail
@@ -231,7 +253,7 @@ jobs:
           said=$(docker run --rm --network container:fence-check --cap-drop ALL --user 1000:1000 \
             -v fence-program:/lemonfiber:ro --entrypoint /lemonfiber/fence \
             alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e \
-            wait - /bin/echo started)
+            wait - - /bin/echo started)
           [ "$said" = started ] || { echo "::error::another image's program said '${said}'"; exit 1; }
           docker run --rm --network none -v fence-program:/lemonfiber --entrypoint /bin/sh fence:check \
             -c 'head -c 1000 /usr/local/bin/fence > /lemonfiber/fence'
@@ -242,7 +264,7 @@ jobs:
           set -euo pipefail
           code=0
           said=$(docker run --rm --network fence-check --cap-drop ALL \
-            --entrypoint /usr/local/bin/fence fence:check wait - /bin/echo started 2>&1) || code=$?
+            --entrypoint /usr/local/bin/fence fence:check wait - - /bin/echo started 2>&1) || code=$?
           if [ "$code" -ne 1 ] || [[ "$said" != *"was not started"* ]] || [[ "$said" == *$'\nstarted'* ]]; then
             echo "::error::in an open network the program's start exited ${code} and said '${said}'"
             exit 1
