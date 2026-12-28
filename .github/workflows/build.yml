@@ -141,6 +141,35 @@ jobs:
                 failed=1
               fi
               exit "$failed"'
+      - name: A program waits for the rules and then starts as itself, whatever its user
+        run: |
+          set -euo pipefail
+          for user in 0:0 1000:1000; do
+            said=$(docker run --rm --network container:fence-check --cap-drop ALL --read-only \
+              --user "$user" --security-opt no-new-privileges --entrypoint /usr/local/bin/fence \
+              fence:check wait - /bin/sh -c 'echo "$(id -u):$(id -g) $$ $1"' sh "two words")
+            if [ "$said" != "$user 1 two words" ]; then
+              echo "::error::behind the rules the program said '${said}', not '${user} 1 two words'"
+              exit 1
+            fi
+          done
+          code=0
+          docker run --rm --network container:fence-check --cap-drop ALL \
+            --entrypoint /usr/local/bin/fence fence:check wait - /bin/sh -c 'exit 7' || code=$?
+          if [ "$code" -ne 7 ]; then
+            echo "::error::the program's own exit was ${code}, not 7"
+            exit 1
+          fi
+      - name: A program is never started in a network nothing holds
+        run: |
+          set -euo pipefail
+          code=0
+          said=$(docker run --rm --network fence-check --cap-drop ALL \
+            --entrypoint /usr/local/bin/fence fence:check wait - /bin/echo started 2>&1) || code=$?
+          if [ "$code" -ne 1 ] || [[ "$said" != *"was not started"* ]] || [[ "$said" == *$'\nstarted'* ]]; then
+            echo "::error::in an open network the program's start exited ${code} and said '${said}'"
+            exit 1
+          fi
       - name: Asks a service in the namespace it joins on loopback, holding no capability
         run: |
           set -euo pipefail

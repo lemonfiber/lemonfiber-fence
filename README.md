@@ -58,6 +58,17 @@ gives `host.docker.internal` that one IPv4 address, and only where the address i
 `10.0.0.0/8`, `100.64.0.0/10`, `172.16.0.0/12`, `192.168.0.0/16`, or `0.0.0.0/8` but its first.
 Otherwise it stays closed, holds every other rule, and says why on standard error.
 
+Run as `fence wait <port> <program> <argument>…`, it guards nothing and starts a program late.
+lemonfiber writes it ahead of the start of a service that runs inside another's network, such as
+a torrent client behind a VPN, because after a restart of its own the engine starts the two at
+once. It waits until the guard answers on that port, or on none where `-` is given, and until the
+kernel itself refuses one byte sent out of each Ethernet interface of the network, over IPv4 and
+IPv6, to a documentation address. Only rules in that network make the kernel refuse it, and only
+the guard may set any, so a service cannot pretend to it. The byte is given one hop and ends on
+this machine where nothing refuses it. Then it becomes the program, with the same process id,
+user, environment and capabilities. Where the network is not held within 60 seconds it starts
+nothing, says why on standard error and exits with 1.
+
 Asked to report its refusals, a fence held inside the stack also holds a let-through: each
 name it is handed with a port, looked up once at start in the namespace's own `/etc/hosts`.
 A new TCP connection to each address that file gives the name passes on that port alone,

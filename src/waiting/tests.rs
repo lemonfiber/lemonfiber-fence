@@ -1,0 +1,178 @@
+use std::cell::Cell;
+use std::net::{Ipv4Addr, TcpListener};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use nix::errno::Errno;
+
+use super::{ethernet, judged, kept, look, named, until, Held, Sent};
+
+fn given(words: &[&str]) -> Vec<String> {
+    words.iter().map(|&word| word.to_owned()).collect()
+}
+
+/// A listing of interfaces of its own beneath the build's scratch directory.
+struct Listed(PathBuf);
+
+impl Listed {
+    fn of(named: &str, interfaces: &[(&str, &str, &str)]) -> std::io::Result<Self> {
+        let root = std::env::temp_dir().join(format!("fence-wait-{named}-{}", std::process::id()));
+        for (name, kind, index) in interfaces {
+            std::fs::create_dir_all(root.join(name))?;
+            std::fs::write(root.join(name).join("type"), kind)?;
+            std::fs::write(root.join(name).join("ifindex"), index)?;
+        }
+        std::fs::create_dir_all(&root)?;
+        Ok(Self(root))
+    }
+
+    fn at(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The guard's port or none, and the program with every argument as it is given.
+#[test]
+fn the_guards_port_and_the_program_are_named() {
+    assert_eq!(
+        named(&given(&["8000", "/init", "", "--flag"])),
+        Ok(Held {
+            port: Some(8000),
+            program: "/init".to_owned(),
+            arguments: given(&["", "--flag"]),
+        })
+    );
+    assert_eq!(
+        named(&given(&["-", "serve"])),
+        Ok(Held {
+            port: None,
+            program: "serve".to_owned(),
+            arguments: Vec::new(),
+        })
+    );
+    for wrong in [
+        &[][..],
+        &["8000"],
+        &["0", "/init"],
+        &["", "/init"],
+        &["/init", "-"],
+    ] {
+        assert!(named(&given(wrong)).is_err(), "{wrong:?}");
+    }
+}
+
+/// Only the kernel's own refusal counts as one, and an error nobody expected never does.
+#[test]
+fn only_a_refusal_of_the_kernels_own_counts() {
+    assert_eq!(kept(Err(Errno::EPERM)), Sent::Refused);
+    for nowhere in [
+        Errno::ENETUNREACH,
+        Errno::ENETDOWN,
+        Errno::EADDRNOTAVAIL,
+        Errno::EAFNOSUPPORT,
+    ] {
+        assert_eq!(kept(Err(nowhere)), Sent::Nowhere);
+    }
+    assert_eq!(kept(Ok(())), Sent::Unrefused);
+    assert_eq!(kept(Err(Errno::EINVAL)), Sent::Unrefused);
+    assert_eq!(kept(Err(Errno::EACCES)), Sent::Unrefused);
+}
+
+/// One way out that is not refused holds the program back, whatever the others do, and so
+/// does a network with no way out at all.
+#[test]
+fn a_network_is_held_where_something_is_refused_and_nothing_let_go() {
+    let one = |name: &str, sent| (name.to_owned(), sent);
+    assert_eq!(
+        judged(&[one("eth0", Sent::Refused), one("eth1", Sent::Nowhere)]),
+        Ok(())
+    );
+    assert_eq!(
+        judged(&[one("eth0", Sent::Refused), one("eth1", Sent::Unrefused)]),
+        Err("the way out of eth1 is not refused yet".to_owned())
+    );
+    for nothing in [&[][..], &[one("eth0", Sent::Nowhere)]] {
+        assert_eq!(
+            judged(nothing),
+            Err("the network has no interface whose way out is refused".to_owned())
+        );
+    }
+}
+
+/// The Ethernet interfaces are listed, and neither loopback nor a tunnel; one that cannot be
+/// read holds everything back.
+#[test]
+fn every_ethernet_interface_is_asked_and_no_tunnel() -> std::io::Result<()> {
+    let listed = Listed::of(
+        "kinds",
+        &[
+            ("lo", "772\n", "1\n"),
+            ("tun0", "65534\n", "3\n"),
+            ("eth1", "1\n", "7\n"),
+            ("eth0", "1\n", "2\n"),
+        ],
+    )?;
+    assert_eq!(
+        ethernet(listed.at()),
+        Ok(vec![("eth0".to_owned(), 2), ("eth1".to_owned(), 7)])
+    );
+    let unread = Listed::of("unread", &[("eth0", "one\n", "2\n")])?;
+    assert_eq!(
+        ethernet(unread.at()),
+        Err("the interface eth0 cannot be read".to_owned())
+    );
+    assert!(ethernet(Path::new("/nowhere/at/all"))
+        .is_err_and(|why| why.starts_with("the network's interfaces cannot be listed: ")));
+    Ok(())
+}
+
+/// The guard's port is asked before anything is sent, and an answering guard does not stand
+/// in for a network that is held.
+#[test]
+fn a_guard_that_answers_is_not_yet_a_network_that_is_held() -> std::io::Result<()> {
+    let listed = Listed::of("none", &[("lo", "772\n", "1\n")])?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let port = listener.local_addr()?.port();
+    let held = named(&given(&[&port.to_string(), "/init"])).map_err(std::io::Error::other)?;
+    assert_eq!(
+        look(&held, listed.at()),
+        Err("the network has no interface whose way out is refused".to_owned())
+    );
+    drop(listener);
+    assert!(look(&held, listed.at())
+        .is_err_and(|why| why.starts_with(&format!("nothing answers on port {port} yet: "))));
+    Ok(())
+}
+
+/// It goes on looking until the network is held, and gives up with the last reason.
+#[test]
+fn it_waits_until_the_network_is_held_or_says_why_it_was_not() {
+    let looks = Cell::new(0);
+    let third = || {
+        looks.set(looks.get() + 1);
+        if looks.get() == 3 {
+            Ok(())
+        } else {
+            Err("not yet".to_owned())
+        }
+    };
+    assert_eq!(
+        until(Duration::from_secs(60), Duration::ZERO, &third),
+        Ok(())
+    );
+    assert_eq!(looks.get(), 3);
+    assert_eq!(
+        until(
+            Duration::ZERO,
+            Duration::ZERO,
+            &|| Err("not yet".to_owned())
+        ),
+        Err("not yet".to_owned())
+    );
+}
