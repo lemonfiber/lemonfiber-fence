@@ -104,16 +104,7 @@ fn main() -> ExitCode {
                 .map_err(|why| format!("this program cannot be found: {why}"))
                 .and_then(|here| waiting::whole(&here, std::path::Path::new(waiting::PROGRAM))),
         ),
-        Some("resolver") => match waiting::resolver() {
-            Ok(()) => {
-                println!("{}", waiting::REFUSED);
-                ExitCode::SUCCESS
-            }
-            Err(why) => {
-                println!("open: {why}");
-                ExitCode::FAILURE
-            }
-        },
+        Some("resolver") => resolver(),
         Some("wait") => wait(&std::env::args().skip(2).collect::<Vec<_>>()),
         Some("render-group") => match render_group::asked(&render_group::listed) {
             Ok(group) => {
@@ -243,6 +234,20 @@ fn wait(given: &[String]) -> ExitCode {
         .exec();
     eprintln!("fence: {} cannot be started: {why}", held.program);
     ExitCode::FAILURE
+}
+
+/// Say whether the rules of this network refuse the engine's own resolver.
+fn resolver() -> ExitCode {
+    match waiting::resolver() {
+        Ok(()) => {
+            println!("{}", waiting::REFUSED);
+            ExitCode::SUCCESS
+        }
+        Err(why) => {
+            println!("open: {why}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// Put the rules refusing every private address in place, then hold the namespace.
