@@ -477,11 +477,26 @@ jobs:
           echo "the engine's host is at ${gateway}"
           lan=$(ip -4 route get 1.1.1.1 | awk '{for (i = 1; i < NF; i++) if ($i == "src") print $(i + 1)}')
           router=$(ip -4 route show default | awk '{print $3; exit}')
-          curl -fsS -o /dev/null "http://${gateway}:18090/"
-          curl -fsS -o /dev/null "http://${lan}:18091/"
+          listening() {
+            local address=$1
+            local port=$2
+            for _ in $(seq 1 10); do
+              if docker run --rm --network host --cap-drop ALL --entrypoint /usr/bin/nc fence:check \
+                -z -w 2 "$address" "$port"; then
+                return 0
+              fi
+              sleep 1
+            done
+            echo "::error::nothing listens at ${address} on port ${port}, so refusing it proves nothing"
+            return 1
+          }
+          for address in "$gateway" "$lan"; do
+            listening "$address" 18090
+            listening "$address" 18091
+          done
           docker network create --subnet 172.30.11.0/24 --gateway 172.30.11.1 fence-core >/dev/null
           held() {
-            name=$1
+            local name=$1
             shift
             docker run -d --name "$name" --network fence-core --read-only \
               --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges \
@@ -500,8 +515,11 @@ jobs:
             return 1
           }
           reached() {
-            docker run --rm --network "container:$1" --cap-drop ALL --entrypoint /bin/sh fence:check \
-              -c "nc -z -w 2 $2 $3"
+            local fence=$1
+            local address=$2
+            local port=$3
+            docker run --rm --network "container:${fence}" --cap-drop ALL --entrypoint /usr/bin/nc \
+              fence:check -z -w 2 "$address" "$port"
           }
           for kind in fenced stack; do
             run=(fence:check)
