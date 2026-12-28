@@ -1,6 +1,8 @@
 use std::cell::RefCell;
 
-use super::{applied, holding, holding_any, probed, probed_reported, Held, Installed, Nft, Ran};
+use super::{
+    applied, holding, holding_any, probed, probed_reported, Held, Installed, Nft, Ran, PROBED_CORE,
+};
 use crate::rules::{ruleset, PROBE, TABLE};
 
 /// An `nft` answering each call with the next of `answers`, and recording what it was
@@ -135,7 +137,7 @@ fn the_probe_installs_the_fences_rules_reads_them_back_and_takes_them_away() {
     );
     assert_eq!(
         asked.first().map(|(_, input)| input.clone()),
-        Some(ruleset(PROBE, &[]))
+        Some(ruleset(PROBE, &[], Some(PROBED_CORE)))
     );
 }
 

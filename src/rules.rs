@@ -34,6 +34,11 @@
 //! it is carried to at the same address first; and every refusal goes through one chain
 //! that logs each new connection it refuses before it refuses it.
 //!
+//! Either ruleset may hold one address and port of the core: a new TCP connection to it
+//! passes ahead of every refusal, where the namespace's routes class the address as one
+//! host, and nothing else to that address does. Without one, a ruleset is what it is for a
+//! service that is not allowed to reach the core.
+//!
 //! Every ruleset refuses every address the namespace's own routes class as broadcast,
 //! multicast or anycast.
 //!
@@ -41,7 +46,7 @@
 //! `dstnat`, so the port it matches is the one the service asked for.
 
 use std::collections::BTreeSet;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddrV4};
 
 use crate::discovery::Discovery;
 use crate::passes::Pass;
@@ -255,13 +260,17 @@ pub struct Reported<'a> {
 /// UDP datagram and IGMP packet to the discovery is dropped, ahead of every address refused.
 /// Every refusal then goes through one chain, which logs each new connection it refuses to
 /// [`GROUP`] before it refuses it.
+///
+/// Where `core` is given, a new TCP connection to it passes ahead of every address refused.
 #[must_use]
 pub fn within(
     table: &str,
     networks: &[Network],
     hosts: &[IpAddr],
     reported: Option<Reported<'_>>,
+    core: Option<SocketAddrV4>,
 ) -> String {
+    let opened = opened(core);
     let inside = |v4: bool| {
         listed(
             networks
@@ -332,7 +341,7 @@ pub fn within(
          \t\toif \"{LOOPBACK}\" meta nfproto ipv6 accept\n\
          \t\tmeta mark {MARK:#x} ct mark {MARK:#x} ip daddr {RESOLVER} \
          meta l4proto {{ tcp, udp }} ct original proto-dst 53 accept\n\
-         {passing}\
+         {passing}{opened}\
          \t\tip daddr @barred_v4 {refuse}\n\
          \t\tip6 daddr @barred_v6 {refuse}\n\
          \t\tip6 daddr {{ {NEIGHBOUR_DESTINATIONS} }} icmpv6 type {{ {NEIGHBOURS} }} \
@@ -354,6 +363,18 @@ pub fn within(
         set("barred_v4", "ipv4_addr", &barred(true)),
         set("barred_v6", "ipv6_addr", &barred(false)),
     )
+}
+
+/// The rule passing a new TCP connection to `core`, where it is given.
+fn opened(core: Option<SocketAddrV4>) -> String {
+    core.map(|at| {
+        format!(
+            "\t\tfib daddr type unicast ip daddr {} tcp dport {} ct state new accept\n",
+            at.ip(),
+            at.port()
+        )
+    })
+    .unwrap_or_default()
 }
 
 /// Each address and port of `passes` of one family a connection passes to, as one set's
@@ -441,9 +462,11 @@ fn set(name: &str, kind: &str, elements: &str) -> String {
 }
 
 /// The ruleset, as `nft -f` reads it, installing `table` and refusing `hosts` beside
-/// every fixed range and every broadcast, multicast and anycast address.
+/// every fixed range and every broadcast, multicast and anycast address, and passing a new
+/// TCP connection to `core` ahead of them, where it is given.
 #[must_use]
-pub fn ruleset(table: &str, hosts: &[IpAddr]) -> String {
+pub fn ruleset(table: &str, hosts: &[IpAddr], core: Option<SocketAddrV4>) -> String {
+    let opened = opened(core);
     let v4 = elements(
         lemonfiber_outward::INTERNAL_V4
             .iter()
@@ -481,6 +504,7 @@ pub fn ruleset(table: &str, hosts: &[IpAddr]) -> String {
          \t\toif \"{LOOPBACK}\" meta nfproto ipv6 accept\n\
          \t\tip daddr {RESOLVER} udp dport 53 accept\n\
          \t\tip daddr {RESOLVER} tcp dport 53 accept\n\
+         {opened}\
          \t\tfib daddr type {{ {SHARED} }} reject\n\
          \t\tip daddr @refused_v4 reject\n\
          \t\tip6 daddr @refused_v6 reject\n\

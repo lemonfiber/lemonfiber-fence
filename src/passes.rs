@@ -205,7 +205,7 @@ fn hosted(name: &str) -> bool {
 /// # Errors
 ///
 /// Where it gives none, or gives one on a line whose address cannot be read.
-fn given(file: &str, name: &str) -> Result<BTreeSet<IpAddr>, String> {
+pub(crate) fn given(file: &str, name: &str) -> Result<BTreeSet<IpAddr>, String> {
     let mut addresses = BTreeSet::new();
     for line in file.lines() {
         let line = line.split(COMMENT).next().unwrap_or_default();

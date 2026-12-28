@@ -155,15 +155,24 @@ pub fn applied(nft: &dyn Nft, table: &str, rules: &str, held: Held) -> Result<()
     holding(nft, table, held)
 }
 
-/// Whether the namespace this runs in can hold the fence's rules: the fence's ruleset
-/// put in place under [`PROBE`], read back, and taken away again.
+/// The address and port of the core the probe's ruleset lets through.
+const PROBED_CORE: std::net::SocketAddrV4 =
+    std::net::SocketAddrV4::new(Ipv4Addr::new(10, 0, 1, 1), 1);
+
+/// Whether the namespace this runs in can hold the fence's rules: the fence's ruleset,
+/// letting one address and port of the core through, put in place under [`PROBE`], read back, and taken away again.
 ///
 /// # Errors
 ///
 /// Why it cannot: `nft` could not run, refused the ruleset, the kernel does not list
 /// what it accepted, or the table could not be taken away again.
 pub fn probed(nft: &dyn Nft) -> Result<(), String> {
-    applied(nft, PROBE, &ruleset(PROBE, &[]), Held::Refusing)?;
+    applied(
+        nft,
+        PROBE,
+        &ruleset(PROBE, &[], Some(PROBED_CORE)),
+        Held::Refusing,
+    )?;
     taken_away(nft)
 }
 
@@ -222,6 +231,7 @@ pub fn probed_reported(
             passes: &PROBED_PASSES,
             discovery: &discovery,
         }),
+        None,
     );
     applied(nft, PROBE, &rules, Held::Reported)?;
     taken_away(nft)
