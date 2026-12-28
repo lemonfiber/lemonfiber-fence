@@ -22,6 +22,8 @@
 //! host, and why a fence would let nothing through to it where it would not, and installs
 //! nothing. Run as `fence reach <port>`, it opens one connection to that address on that
 //! port, sends nothing, and prints `reached`, or `unreached` and why. Run as `fence
+//! program`, it prints `held` where the volume mounted at `/lemonfiber` holds this very
+//! program and why not where it does not. Run as `fence
 //! wait <port> <program> <argument>…`, it waits until the network it was started in refuses
 //! everything its guard does not carry, and becomes the program. Run as `fence
 //! render-group`, it prints the id of the group owning the host's
@@ -95,6 +97,11 @@ fn main() -> ExitCode {
             }
         },
         Some("reach") => reach(&std::env::args().skip(2).collect::<Vec<_>>()),
+        Some("program") => probe(
+            std::env::current_exe()
+                .map_err(|why| format!("this program cannot be found: {why}"))
+                .and_then(|here| waiting::whole(&here, std::path::Path::new(waiting::PROGRAM))),
+        ),
         Some("wait") => wait(&std::env::args().skip(2).collect::<Vec<_>>()),
         Some("render-group") => match render_group::asked(&render_group::listed) {
             Ok(group) => {
@@ -134,7 +141,7 @@ fn main() -> ExitCode {
             eprintln!(
                 "fence: {other:?} is not a command; run it with none, with `stack`, with \
                  `health`, with `nftables`, with `addresses`, with `gateway`, with \
-                 `reach`, with `wait`, with `render-group` or with `ask`"
+                 `reach`, with `program`, with `wait`, with `render-group` or with `ask`"
             );
             ExitCode::from(2)
         }

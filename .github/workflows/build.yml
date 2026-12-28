@@ -160,6 +160,21 @@ jobs:
             echo "::error::the program's own exit was ${code}, not 7"
             exit 1
           fi
+      - name: A volume filled from the image holds the program, and half of it is told apart
+        run: |
+          set -euo pipefail
+          held() { docker run --rm --network none --read-only --cap-drop ALL \
+            -v fence-program:/lemonfiber:ro fence:check program; }
+          said=$(held)
+          [ "$said" = held ] || { echo "::error::a fresh volume answered '${said}'"; exit 1; }
+          said=$(docker run --rm --network container:fence-check --cap-drop ALL --user 1000:1000 \
+            -v fence-program:/lemonfiber:ro --entrypoint /lemonfiber/fence alpine:3.25 \
+            wait - /bin/echo started)
+          [ "$said" = started ] || { echo "::error::another image's program said '${said}'"; exit 1; }
+          docker run --rm --network none -v fence-program:/lemonfiber --entrypoint /bin/sh fence:check \
+            -c 'head -c 1000 /usr/local/bin/fence > /lemonfiber/fence'
+          if said=$(held); then echo "::error::half a program answered '${said}'"; exit 1; fi
+          docker volume rm fence-program >/dev/null
       - name: A program is never started in a network nothing holds
         run: |
           set -euo pipefail

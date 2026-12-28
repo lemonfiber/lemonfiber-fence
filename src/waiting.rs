@@ -14,6 +14,7 @@
 use std::io::IoSlice;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpStream};
 use std::os::fd::AsRawFd as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -30,6 +31,10 @@ pub const PATIENCE: Duration = Duration::from_secs(60);
 
 /// How long is waited between one look and the next.
 pub const BETWEEN: Duration = Duration::from_millis(10);
+
+/// Where the image holds this program alone, which is what fills the volume lemonfiber mounts
+/// in each service it stands ahead of.
+pub const PROGRAM: &str = "/lemonfiber/fence";
 
 /// What the port is named where the guard answers on none.
 const PORTLESS: &str = "-";
@@ -83,6 +88,30 @@ pub fn named(given: &[String]) -> Result<Held, String> {
         arguments: arguments.to_vec(),
     })
 }
+
+/// Whether the program at `there` is, byte for byte, the one at `here`.
+///
+/// # Errors
+///
+/// Why it is not, or which of the two cannot be read.
+pub fn whole(here: &Path, there: &Path) -> Result<(), String> {
+    let read = |at: &Path| {
+        std::fs::read(at).map_err(|why| format!("{} cannot be read: {why}", at.display()))
+    };
+    let runs = std::fs::metadata(there)
+        .map(|held| held.permissions().mode() & EVERYBODY_RUNS == EVERYBODY_RUNS)
+        .unwrap_or_default();
+    if read(there)? != read(here)? {
+        return Err(format!("{} is not this image's program", there.display()));
+    }
+    if !runs {
+        return Err(format!("{} cannot be run by everybody", there.display()));
+    }
+    Ok(())
+}
+
+/// The permission bits letting the owner, the group and everybody else run a file.
+const EVERYBODY_RUNS: u32 = 0o111;
 
 /// What the kernel did with a byte sent out of one interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

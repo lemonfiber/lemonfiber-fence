@@ -69,6 +69,10 @@ this machine where nothing refuses it. Then it becomes the program, with the sam
 user, environment and capabilities. Where the network is not held within 60 seconds it starts
 nothing, says why on standard error and exits with 1.
 
+lemonfiber hands it to those services in a volume the engine fills from `/lemonfiber` in this
+image. Run as `fence program` with that volume mounted there, it prints `held` where the volume
+holds this very program, whole and runnable by everybody, and why not where it does not.
+
 Asked to report its refusals, a fence held inside the stack also holds a let-through: each
 name it is handed with a port, looked up once at start in the namespace's own `/etc/hosts`.
 A new TCP connection to each address that file gives the name passes on that port alone,

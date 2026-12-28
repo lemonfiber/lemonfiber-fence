@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use nix::errno::Errno;
 
-use super::{ethernet, judged, kept, look, named, until, Held, Sent};
+use super::{ethernet, judged, kept, look, named, until, whole, Held, Sent};
 
 fn given(words: &[&str]) -> Vec<String> {
     words.iter().map(|&word| word.to_owned()).collect()
@@ -175,4 +175,24 @@ fn it_waits_until_the_network_is_held_or_says_why_it_was_not() {
         ),
         Err("not yet".to_owned())
     );
+}
+
+/// The program in the volume is this image's to the byte, and one everybody may run.
+#[test]
+fn half_a_program_or_another_is_not_this_images() -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let listed = Listed::of("whole", &[])?;
+    let (here, there) = (listed.at().join("here"), listed.at().join("there"));
+    std::fs::write(&here, "the whole program")?;
+    std::fs::write(&there, "the whole program")?;
+    std::fs::set_permissions(&there, std::fs::Permissions::from_mode(0o755))?;
+    assert_eq!(whole(&here, &there), Ok(()));
+    std::fs::set_permissions(&there, std::fs::Permissions::from_mode(0o700))?;
+    assert!(whole(&here, &there).is_err_and(|why| why.ends_with("cannot be run by everybody")));
+    std::fs::write(&there, "the whole")?;
+    assert!(whole(&here, &there).is_err_and(|why| why.ends_with("is not this image's program")));
+    std::fs::remove_file(&there)?;
+    assert!(whole(&here, &there).is_err_and(|why| why.contains("cannot be read: ")));
+    Ok(())
 }
