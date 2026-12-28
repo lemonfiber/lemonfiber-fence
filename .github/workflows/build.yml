@@ -448,6 +448,82 @@ jobs:
           fi
           docker rm -fv fence-discovery >/dev/null
           docker network rm fence-discovery >/dev/null
+      - name: Lets the core through on one address and port, and on nothing beside them
+        run: |
+          set -euo pipefail
+          python3 -m http.server 18090 --bind 0.0.0.0 >/dev/null 2>&1 &
+          python3 -m http.server 18091 --bind 0.0.0.0 >/dev/null 2>&1 &
+          gateway=$(docker run --rm --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges --add-host host.docker.internal:host-gateway fence:check gateway)
+          echo "the engine's host is at ${gateway}"
+          lan=$(ip -4 route get 1.1.1.1 | awk '{for (i = 1; i < NF; i++) if ($i == "src") print $(i + 1)}')
+          router=$(ip -4 route show default | awk '{print $3; exit}')
+          curl -fsS -o /dev/null "http://${gateway}:18090/"
+          curl -fsS -o /dev/null "http://${lan}:18091/"
+          docker network create --subnet 172.30.11.0/24 --gateway 172.30.11.1 fence-core >/dev/null
+          held() {
+            name=$1
+            shift
+            docker run -d --name "$name" --network fence-core --read-only \
+              --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges \
+              -e "LEMONFIBER_FENCE_HOST_ADDRESSES=${gateway},${lan},172.30.11.1" \
+              -e LEMONFIBER_FENCE_NETWORKS=172.30.11.0/24=172.30.11.1 -e LEMONFIBER_FENCE_NAMES=peer \
+              "$@" >/dev/null
+            for _ in $(seq 1 20); do
+              if docker exec "$name" /usr/local/bin/fence health; then
+                docker logs "$name"
+                return 0
+              fi
+              sleep 1
+            done
+            docker logs "$name"
+            echo "::error::the fence ${name} did not report its rules in force"
+            return 1
+          }
+          reached() {
+            docker run --rm --network "container:$1" --cap-drop ALL --entrypoint /bin/sh fence:check \
+              -c "nc -z -w 2 $2 $3"
+          }
+          for mode in "" stack; do
+            held "fence-core-open${mode}" --add-host host.docker.internal:host-gateway \
+              -e "LEMONFIBER_FENCE_CORE=${gateway}:18090" fence:check $mode
+            if ! reached "fence-core-open${mode}" host.docker.internal 18090; then
+              echo "::error::the core was not reached through the fence '${mode}'"
+              exit 1
+            fi
+            for beside in "${gateway} 18091" "${lan} 18090" "${lan} 18091" "172.30.11.1 18090" \
+              "${router} 18090" "${router} 53" "10.0.0.1 18090"; do
+              if reached "fence-core-open${mode}" $beside; then
+                echo "::error::${beside} was reached beside the core through the fence '${mode}'"
+                exit 1
+              fi
+            done
+            held "fence-core-shut${mode}" --add-host host.docker.internal:host-gateway fence:check $mode
+            held "fence-core-other${mode}" --add-host "host.docker.internal:${lan}" \
+              -e "LEMONFIBER_FENCE_CORE=${gateway}:18090" fence:check $mode
+            held "fence-core-public${mode}" --add-host host.docker.internal:203.0.113.9 \
+              -e LEMONFIBER_FENCE_CORE=203.0.113.9:18090 fence:check $mode
+            for name in "fence-core-shut${mode}" "fence-core-other${mode}" "fence-core-public${mode}"; do
+              if reached "$name" "$gateway" 18090; then
+                echo "::error::the core was reached through ${name}, which is not open to it"
+                exit 1
+              fi
+            done
+          done
+          if reached fence-core-openstack 1.1.1.1 443; then
+            echo "::error::the internet was reached from inside the stack beside the core"
+            exit 1
+          fi
+          code=0
+          docker run --rm --network none --cap-drop ALL --cap-add NET_ADMIN \
+            -e LEMONFIBER_FENCE_HOST_ADDRESSES=203.0.113.9 \
+            -e "LEMONFIBER_FENCE_CORE=${gateway}:18090-18091" fence:check || code=$?
+          if [ "$code" -ne 2 ]; then
+            echo "::error::handed a range of ports, the fence exited ${code} rather than refusing to start"
+            exit 1
+          fi
+          docker ps -aq --filter name=fence-core- | xargs docker rm -fv >/dev/null
+          docker network rm fence-core >/dev/null
       - name: Answers the host's own addresses on the host's network, holding no capability
         run: |
           set -euo pipefail
