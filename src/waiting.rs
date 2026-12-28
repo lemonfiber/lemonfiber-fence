@@ -27,7 +27,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 pub const INTERFACES: &str = "/sys/class/net";
 
 /// How long the network has to be held.
-pub const PATIENCE: Duration = Duration::from_secs(60);
+pub const PATIENCE: Duration = Duration::from_mins(1);
 
 /// How long is waited between one look and the next.
 pub const BETWEEN: Duration = Duration::from_millis(10);
@@ -99,8 +99,7 @@ pub fn whole(here: &Path, there: &Path) -> Result<(), String> {
         std::fs::read(at).map_err(|why| format!("{} cannot be read: {why}", at.display()))
     };
     let runs = std::fs::metadata(there)
-        .map(|held| held.permissions().mode() & EVERYBODY_RUNS == EVERYBODY_RUNS)
-        .unwrap_or_default();
+        .is_ok_and(|held| held.permissions().mode() & EVERYBODY_RUNS == EVERYBODY_RUNS);
     if read(there)? != read(here)? {
         return Err(format!("{} is not this image's program", there.display()));
     }

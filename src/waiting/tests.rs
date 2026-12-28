@@ -163,7 +163,7 @@ fn it_waits_until_the_network_is_held_or_says_why_it_was_not() {
         }
     };
     assert_eq!(
-        until(Duration::from_secs(60), Duration::ZERO, &third),
+        until(Duration::from_mins(1), Duration::ZERO, &third),
         Ok(())
     );
     assert_eq!(looks.get(), 3);
