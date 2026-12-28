@@ -17,4 +17,4 @@ jobs:
       contents: read
       pull-requests: read
       statuses: write
-    uses: lemonfiber/spec/.github/workflows/pin-only.yml@d9ecae6ee4fbc20850c8343c6fbfcf5e96622692 # v1.0.220
+    uses: lemonfiber/spec/.github/workflows/pin-only.yml@a2963ba19790d39570f88e1ecc225f30d9ce977e # v1.0.222
