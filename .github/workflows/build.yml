@@ -503,46 +503,57 @@ jobs:
             docker run --rm --network "container:$1" --cap-drop ALL --entrypoint /bin/sh fence:check \
               -c "nc -z -w 2 $2 $3"
           }
-          for mode in "" stack; do
-            held "fence-core-open${mode}" --add-host host.docker.internal:host-gateway \
-              -e "LEMONFIBER_FENCE_CORE=${gateway}:18090" fence:check $mode
-            if ! reached "fence-core-open${mode}" host.docker.internal 18090; then
-              echo "::error::the core was not reached through the fence '${mode}'"
+          for kind in fenced stack; do
+            run=(fence:check)
+            if [ "$kind" = stack ]; then
+              run+=(stack)
+            fi
+            held "fence-core-open-${kind}" --add-host host.docker.internal:host-gateway \
+              -e "LEMONFIBER_FENCE_CORE=${gateway}:18090" "${run[@]}"
+            if ! reached "fence-core-open-${kind}" host.docker.internal 18090; then
+              echo "::error::the core was not reached through the fence '${kind}'"
               exit 1
             fi
-            said=$(docker run --rm --network "container:fence-core-open${mode}" --read-only --cap-drop ALL \
+            said=$(docker run --rm --network "container:fence-core-open-${kind}" --read-only --cap-drop ALL \
               --security-opt no-new-privileges fence:check reach 18090)
             if [ "$said" != reached ]; then
-              echo "::error::fence reach answered '${said}' through the fence '${mode}'"
+              echo "::error::fence reach answered '${said}' through the fence '${kind}'"
               exit 1
             fi
             code=0
-            said=$(docker run --rm --network "container:fence-core-open${mode}" --read-only --cap-drop ALL \
+            said=$(docker run --rm --network "container:fence-core-open-${kind}" --read-only --cap-drop ALL \
               --security-opt no-new-privileges fence:check reach 18091) || code=$?
             if [ "$code" -ne 1 ] || [ "${said%% *}" != unreached ]; then
-              echo "::error::fence reach exited ${code} and answered '${said}' for a port the fence '${mode}' refuses"
+              echo "::error::fence reach exited ${code} and answered '${said}' for a port the fence '${kind}' refuses"
               exit 1
             fi
-            for beside in "${gateway} 18091" "${lan} 18090" "${lan} 18091" "172.30.11.1 18090" \
-              "${router} 18090" "${router} 53" "10.0.0.1 18090"; do
-              if reached "fence-core-open${mode}" $beside; then
-                echo "::error::${beside} was reached beside the core through the fence '${mode}'"
+            while read -r address port; do
+              if reached "fence-core-open-${kind}" "$address" "$port"; then
+                echo "::error::${address} was reached on port ${port} beside the core through the fence '${kind}'"
                 exit 1
               fi
-            done
-            held "fence-core-shut${mode}" --add-host host.docker.internal:host-gateway fence:check $mode
-            held "fence-core-other${mode}" --add-host "host.docker.internal:${lan}" \
-              -e "LEMONFIBER_FENCE_CORE=${gateway}:18090" fence:check $mode
-            held "fence-core-public${mode}" --add-host host.docker.internal:203.0.113.9 \
-              -e LEMONFIBER_FENCE_CORE=203.0.113.9:18090 fence:check $mode
-            for name in "fence-core-shut${mode}" "fence-core-other${mode}" "fence-core-public${mode}"; do
+            done <<BESIDE
+          ${gateway} 18091
+          ${lan} 18090
+          ${lan} 18091
+          172.30.11.1 18090
+          ${router} 18090
+          ${router} 53
+          10.0.0.1 18090
+          BESIDE
+            held "fence-core-shut-${kind}" --add-host host.docker.internal:host-gateway "${run[@]}"
+            held "fence-core-other-${kind}" --add-host "host.docker.internal:${lan}" \
+              -e "LEMONFIBER_FENCE_CORE=${gateway}:18090" "${run[@]}"
+            held "fence-core-public-${kind}" --add-host host.docker.internal:203.0.113.9 \
+              -e LEMONFIBER_FENCE_CORE=203.0.113.9:18090 "${run[@]}"
+            for name in "fence-core-shut-${kind}" "fence-core-other-${kind}" "fence-core-public-${kind}"; do
               if reached "$name" "$gateway" 18090; then
                 echo "::error::the core was reached through ${name}, which is not open to it"
                 exit 1
               fi
             done
           done
-          if reached fence-core-openstack 1.1.1.1 443; then
+          if reached fence-core-open-stack 1.1.1.1 443; then
             echo "::error::the internet was reached from inside the stack beside the core"
             exit 1
           fi
