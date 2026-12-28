@@ -265,7 +265,7 @@ jobs:
           code=0
           said=$(docker run --rm --network fence-check --cap-drop ALL \
             --entrypoint /usr/local/bin/fence fence:check wait - - /bin/echo started 2>&1) || code=$?
-          if [ "$code" -ne 1 ] || [[ "$said" != *"was not started"* ]] || [[ "$said" == *$'\nstarted'* ]]; then
+          if [ "$code" -ne 1 ] || [[ "$said" != *"fence: not started yet: "*"fence: not started: "* ]] || [[ "$said" == *$'\nstarted'* ]]; then
             echo "::error::in an open network the program's start exited ${code} and said '${said}'"
             exit 1
           fi

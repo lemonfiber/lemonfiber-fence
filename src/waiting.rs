@@ -42,6 +42,9 @@ pub const PATIENCE: Duration = Duration::from_mins(1);
 /// How long is waited between one look and the next.
 pub const BETWEEN: Duration = Duration::from_millis(10);
 
+/// How long is waited before it is said.
+pub const ALOUD: Duration = Duration::from_secs(5);
+
 /// Where the image holds this program alone, which is what fills the volume lemonfiber mounts
 /// in each service it stands ahead of.
 pub const PROGRAM: &str = "/lemonfiber/fence";
@@ -197,28 +200,47 @@ pub enum Unstarted {
     Ended,
 }
 
-/// Wait until `look` answers that the network is held, for as long as `patience`, a look
-/// every `between`, unless `ended` answers that this is told to end first.
+/// How long a network is waited for, and how.
+#[derive(Debug, Clone, Copy)]
+pub struct Pace {
+    /// How long in all.
+    pub patience: Duration,
+    /// How long before it is said that it is waited for.
+    pub aloud: Duration,
+    /// How long between two looks.
+    pub between: Duration,
+}
+
+/// Wait at `pace` until `look` answers that the network is held, unless `ended` answers that
+/// this is told to end first, and `say` once why it is waited for where it lasts. Answers
+/// whether that was said.
 ///
 /// # Errors
 ///
 /// Why the program is not to be started.
 pub fn until(
-    patience: Duration,
-    between: Duration,
+    pace: Pace,
     look: &dyn Fn() -> Result<(), String>,
     ended: &dyn Fn() -> bool,
-) -> Result<(), Unstarted> {
+    say: &dyn Fn(&str),
+) -> Result<bool, Unstarted> {
     let began = Instant::now();
+    let mut said = false;
     loop {
         let looked = look();
         if ended() {
             return Err(Unstarted::Ended);
         }
         match looked {
-            Ok(()) => return Ok(()),
-            Err(why) if began.elapsed() >= patience => return Err(Unstarted::Late(why)),
-            Err(_) => std::thread::sleep(between),
+            Ok(()) => return Ok(said),
+            Err(why) if began.elapsed() >= pace.patience => return Err(Unstarted::Late(why)),
+            Err(why) => {
+                if !said && began.elapsed() >= pace.aloud {
+                    say(&why);
+                    said = true;
+                }
+                std::thread::sleep(pace.between);
+            }
         }
     }
 }
@@ -234,7 +256,12 @@ pub fn listening() -> Result<SignalFd, String> {
     ending
         .thread_block()
         .and_then(|()| SignalFd::with_flags(&ending, SfdFlags::SFD_NONBLOCK))
-        .map_err(|why| format!("it cannot hear that it is to stop: {why}"))
+        .map_err(because("it cannot hear that it is to stop"))
+}
+
+/// `what` went wrong, with why the kernel says it did.
+fn because(what: &'static str) -> impl Fn(Errno) -> String {
+    move |why| format!("{what}: {}", why.desc())
 }
 
 /// The signals that end a program.
@@ -259,7 +286,7 @@ pub fn handed_back(listener: SignalFd) -> Result<(), String> {
     drop(listener);
     ending()
         .thread_unblock()
-        .map_err(|why| format!("it could not be told to stop: {why}"))
+        .map_err(because("it could not be told to stop"))
 }
 
 /// Whether `listener` heard a signal that ends a program.
@@ -368,8 +395,7 @@ fn ethernet(listed: &Path) -> Result<Vec<(String, u32)>, String> {
 ///
 /// Where the namespace's addresses cannot be listed.
 fn addressed(name: &str, six: bool) -> Result<bool, String> {
-    let listed =
-        getifaddrs().map_err(|why| format!("the network's addresses cannot be listed: {why}"))?;
+    let listed = getifaddrs().map_err(because("the network's addresses cannot be listed"))?;
     Ok(listed
         .filter(|one| one.interface_name == name)
         .filter_map(|one| one.address)

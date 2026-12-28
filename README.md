@@ -69,7 +69,8 @@ this machine where nothing refuses it. Then it becomes the program, with the sam
 user, environment and capabilities. Where the network is not held within 60 seconds it starts
 nothing, says why on standard error and exits with 1. An interface with an IPv6 address the
 kernel is still trying out counts as one that has it, so it has to be refused as well. Told to
-stop while it waits, it ends at once.
+stop while it waits, it ends at once. After five seconds it says on standard error
+that the program is not started yet and why, and that it started once it did.
 
 A guard may end on rules it reads from a file, the last of them refusing the engine's own
 resolver at `127.0.0.11`, which asks from the machine itself. Where `<resolver>` is

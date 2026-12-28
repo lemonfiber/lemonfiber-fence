@@ -207,22 +207,27 @@ fn wait(given: &[String]) -> ExitCode {
     let listener = match waiting::listening() {
         Ok(listener) => listener,
         Err(why) => {
-            eprintln!("fence: {} was not started, since {why}", held.program);
+            eprintln!("fence: not started: {}: {why}", held.program);
             return ExitCode::FAILURE;
         }
     };
+    let pace = waiting::Pace {
+        patience: waiting::PATIENCE,
+        aloud: waiting::ALOUD,
+        between: waiting::BETWEEN,
+    };
     match waiting::until(
-        waiting::PATIENCE,
-        waiting::BETWEEN,
+        pace,
         &|| waiting::look(&held, listed),
         &|| waiting::told(&listener),
+        &|why| eprintln!("fence: not started yet: {} waits: {why}", held.program),
     ) {
-        Ok(()) => {}
+        Ok(false) => {}
+        Ok(true) => eprintln!("fence: started: {}", held.program),
         Err(waiting::Unstarted::Ended) => return ExitCode::SUCCESS,
         Err(waiting::Unstarted::Late(why)) => {
             eprintln!(
-                "fence: {} was not started, since its network was not held within {} seconds: \
-                 {why}",
+                "fence: not started: {} waited {} seconds for its network to be held: {why}",
                 held.program,
                 waiting::PATIENCE.as_secs()
             );
@@ -230,7 +235,7 @@ fn wait(given: &[String]) -> ExitCode {
         }
     }
     if let Err(why) = waiting::handed_back(listener) {
-        eprintln!("fence: {} was not started, since {why}", held.program);
+        eprintln!("fence: not started: {}: {why}", held.program);
         return ExitCode::FAILURE;
     }
     let why = std::process::Command::new(&held.program)

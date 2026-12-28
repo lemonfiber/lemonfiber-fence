@@ -7,8 +7,8 @@ use nix::errno::Errno;
 use nix::sys::signal::{raise, SigSet, Signal};
 
 use super::{
-    addressed, became, ethernet, handed_back, judged, kept, listening, look, named, refused_at,
-    told, until, whole, Asked, Held, Sent, Unstarted,
+    addressed, became, because, ethernet, handed_back, judged, kept, listening, look, named,
+    refused_at, told, until, whole, Asked, Held, Pace, Sent, Unstarted,
 };
 
 fn given(words: &[&str]) -> Vec<String> {
@@ -78,6 +78,10 @@ fn the_guards_port_and_the_program_are_named() {
 /// nobody expected, never does.
 #[test]
 fn only_a_refusal_of_the_kernels_own_counts() {
+    assert_eq!(
+        because("it broke")(Errno::EPERM),
+        "it broke: Operation not permitted"
+    );
     assert_eq!(kept(Err(Errno::EPERM)), Sent::Refused);
     assert_eq!(kept(Err(Errno::ENETUNREACH)), Sent::Unrouted);
     for unsourced in [Errno::EADDRNOTAVAIL, Errno::EAFNOSUPPORT] {
@@ -250,7 +254,17 @@ fn a_resolver_that_is_not_refused_yet_is_waited_for_where_the_guard_refuses_it(
     Ok(())
 }
 
-/// It goes on looking until the network is held, and gives up with the last reason.
+/// Waiting for `patience` in all, said after `aloud`, without a pause.
+const fn pace(patience: Duration, aloud: Duration) -> Pace {
+    Pace {
+        patience,
+        aloud,
+        between: Duration::ZERO,
+    }
+}
+
+/// It goes on looking until the network is held, saying so once where it lasts, and gives up
+/// with the last reason.
 #[test]
 fn it_waits_until_the_network_is_held_or_says_why_it_was_not() {
     let looks = Cell::new(0);
@@ -263,14 +277,20 @@ fn it_waits_until_the_network_is_held_or_says_why_it_was_not() {
         }
     };
     let never = || false;
+    let said = Cell::new(0);
+    let say = |why: &str| said.set(said.get() + why.len());
+    let minute = Duration::from_mins(1);
+    assert_eq!(until(pace(minute, minute), &third, &never, &say), Ok(false));
+    assert_eq!((looks.get(), said.get()), (3, 0));
+    looks.set(0);
     assert_eq!(
-        until(Duration::from_mins(1), Duration::ZERO, &third, &never),
-        Ok(())
+        until(pace(minute, Duration::ZERO), &third, &never, &say),
+        Ok(true)
     );
-    assert_eq!(looks.get(), 3);
+    assert_eq!((looks.get(), said.get()), (3, "not yet".len()));
     let not_yet = || Err("not yet".to_owned());
     assert_eq!(
-        until(Duration::ZERO, Duration::ZERO, &not_yet, &never),
+        until(pace(Duration::ZERO, minute), &not_yet, &never, &say),
         Err(Unstarted::Late("not yet".to_owned()))
     );
 }
@@ -281,10 +301,10 @@ fn it_ends_where_it_is_told_to_while_it_waits() {
     for look in [Ok(()), Err("not yet".to_owned())] {
         assert_eq!(
             until(
-                Duration::from_mins(1),
-                Duration::ZERO,
+                pace(Duration::from_mins(1), Duration::ZERO),
                 &|| look.clone(),
-                &|| true
+                &|| true,
+                &|_| ()
             ),
             Err(Unstarted::Ended)
         );
