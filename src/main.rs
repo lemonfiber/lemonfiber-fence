@@ -20,7 +20,9 @@
 //! addresses`, it prints the addresses of the host whose network it is on and installs
 //! nothing. Run as `fence gateway`, it prints the address its hosts file gives the engine's
 //! host, and why a fence would let nothing through to it where it would not, and installs
-//! nothing. Run as `fence render-group`, it prints the id of the group owning the host's
+//! nothing. Run as `fence reach <port>`, it opens one connection to that address on that
+//! port, sends nothing, and prints `reached`, or `unreached` and why. Run as `fence
+//! render-group`, it prints the id of the group owning the host's
 //! render devices, or nothing where there are none, and installs nothing. Run as `fence
 //! ask <method> <port> <path>`, it asks the service on `127.0.0.1` at that port, prints
 //! its status, its `content-type` and its body, and installs nothing.
@@ -32,6 +34,7 @@ mod discovery;
 mod names;
 mod opening;
 mod passes;
+mod reaching;
 mod refusals;
 mod render_group;
 mod resolving;
@@ -87,6 +90,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("reach") => reach(&std::env::args().skip(2).collect::<Vec<_>>()),
         Some("render-group") => match render_group::asked(&render_group::listed) {
             Ok(group) => {
                 if let Some(group) = group {
@@ -125,7 +129,7 @@ fn main() -> ExitCode {
             eprintln!(
                 "fence: {other:?} is not a command; run it with none, with `stack`, with \
                  `health`, with `nftables`, with `addresses`, with `gateway`, with \
-                 `render-group` or with `ask`"
+                 `reach`, with `render-group` or with `ask`"
             );
             ExitCode::from(2)
         }
@@ -147,6 +151,23 @@ fn probe(probed: Result<(), String>) -> ExitCode {
         Err(why) => {
             println!("{why}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+/// Print whether the core is reached on the one port `given` names.
+fn reach(given: &[String]) -> ExitCode {
+    let port = match given {
+        [port] => reaching::named(Some(port)),
+        _ => reaching::named(None),
+    };
+    match port {
+        Err(why) => refused(&why),
+        Ok(port) => {
+            let reached =
+                hosts().and_then(|file| reaching::reached(&file, port, reaching::PATIENCE));
+            println!("{}", reaching::said(&reached));
+            ExitCode::from(u8::from(reached.is_err()))
         }
     }
 }

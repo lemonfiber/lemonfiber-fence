@@ -341,6 +341,25 @@ jobs:
             echo "::error::a connection let through was reported refused"
             exit 1
           fi
+          if grep "^fence: refused" <<<"$logged" \
+            | grep -vE '^fence: refused (question [a-z0-9._?-]+|connection [0-9a-f.:]+ ([0-9]+|-))$'; then
+            echo "::error::a line beginning 'fence: refused' is not a refusal"
+            exit 1
+          fi
+          before=$(docker exec fence-report nft list ruleset)
+          code=0
+          docker run --rm --network container:fence-report --read-only --cap-drop ALL --cap-add NET_ADMIN \
+            -e LEMONFIBER_FENCE_HOST_ADDRESSES=203.0.113.9 \
+            -e LEMONFIBER_FENCE_NETWORKS=172.30.8.0/24=172.30.8.1 -e LEMONFIBER_FENCE_NAMES=peer \
+            -e LEMONFIBER_FENCE_REPORTED=refusals fence:check stack || code=$?
+          if [ "$code" -ne 1 ]; then
+            echo "::error::a fence whose refusal log another holds exited ${code} rather than 1"
+            exit 1
+          fi
+          if [ "$(docker exec fence-report nft list ruleset)" != "$before" ]; then
+            echo "::error::a fence that could not listen for its refusals put its rules in place"
+            exit 1
+          fi
           docker rm -fv fence-report >/dev/null
           docker network rm fence-report >/dev/null
       - name: Refuses a let-through it cannot hold exactly
@@ -489,6 +508,19 @@ jobs:
               -e "LEMONFIBER_FENCE_CORE=${gateway}:18090" fence:check $mode
             if ! reached "fence-core-open${mode}" host.docker.internal 18090; then
               echo "::error::the core was not reached through the fence '${mode}'"
+              exit 1
+            fi
+            said=$(docker run --rm --network "container:fence-core-open${mode}" --read-only --cap-drop ALL \
+              --security-opt no-new-privileges fence:check reach 18090)
+            if [ "$said" != reached ]; then
+              echo "::error::fence reach answered '${said}' through the fence '${mode}'"
+              exit 1
+            fi
+            code=0
+            said=$(docker run --rm --network "container:fence-core-open${mode}" --read-only --cap-drop ALL \
+              --security-opt no-new-privileges fence:check reach 18091) || code=$?
+            if [ "$code" -ne 1 ] || [ "${said%% *}" != unreached ]; then
+              echo "::error::fence reach exited ${code} and answered '${said}' for a port the fence '${mode}' refuses"
               exit 1
             fi
             for beside in "${gateway} 18091" "${lan} 18090" "${lan} 18091" "172.30.11.1 18090" \
