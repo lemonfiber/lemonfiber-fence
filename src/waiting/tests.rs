@@ -7,8 +7,8 @@ use nix::errno::Errno;
 use nix::sys::signal::{raise, SigSet, Signal};
 
 use super::{
-    addressed, ethernet, handed_back, judged, kept, listening, look, named, refused_at, told,
-    until, whole, Asked, Held, Sent, Unstarted,
+    addressed, became, ethernet, handed_back, judged, kept, listening, look, named, refused_at,
+    told, until, whole, Asked, Held, Sent, Unstarted,
 };
 
 fn given(words: &[&str]) -> Vec<String> {
@@ -243,6 +243,10 @@ fn a_resolver_that_is_not_refused_yet_is_waited_for_where_the_guard_refuses_it(
     assert_eq!(refused_at(at), Err("it was let go".to_owned()));
     let nowhere = std::net::SocketAddrV4::new(Ipv4Addr::BROADCAST, 53);
     assert!(refused_at(nowhere).is_err());
+    let answered = |number| became(Err(std::io::Error::from_raw_os_error(number)));
+    assert_eq!(answered(Errno::EPERM as i32), Ok(()));
+    assert!(answered(Errno::ENETUNREACH as i32).is_err());
+    assert!(became(Err(std::io::Error::other("of no number"))).is_err());
     Ok(())
 }
 

@@ -314,14 +314,25 @@ pub fn resolver() -> Result<(), String> {
 ///
 /// What became of it, where they do not.
 fn refused_at(at: SocketAddrV4) -> Result<(), String> {
-    let sent = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
-        .and_then(|socket| socket.send_to(&[0], at))
-        .map_err(|why| (why.raw_os_error().map(Errno::from_raw), why));
-    match sent {
-        Err((Some(Errno::EPERM), _)) => Ok(()),
-        Err((_, why)) => Err(why.to_string()),
+    became(UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).and_then(|socket| socket.send_to(&[0], at)))
+}
+
+/// Whether `sent` says the kernel refused a byte.
+///
+/// # Errors
+///
+/// What became of it, where it does not.
+fn became(sent: std::io::Result<usize>) -> Result<(), String> {
+    match sent.map_err(numbered) {
+        Err(Errno::EPERM) => Ok(()),
+        Err(why) => Err(why.desc().to_owned()),
         Ok(_) => Err("it was let go".to_owned()),
     }
+}
+
+/// The kernel's own number for `why`.
+fn numbered(why: std::io::Error) -> Errno {
+    Errno::try_from(why).unwrap_or(Errno::UnknownErrno)
 }
 
 /// Each Ethernet interface listed at `listed`, by name, with its number.
@@ -381,18 +392,14 @@ fn addressed(name: &str, six: bool) -> Result<bool, String> {
 ///
 /// What the kernel answered.
 fn out_of(index: u32, at: SocketAddr) -> Result<(), Errno> {
-    let raw = |why: std::io::Error| {
-        why.raw_os_error()
-            .map_or(Errno::UnknownErrno, Errno::from_raw)
-    };
     let socket =
-        Socket::new(Domain::for_address(at), Type::DGRAM, Some(Protocol::UDP)).map_err(raw)?;
+        Socket::new(Domain::for_address(at), Type::DGRAM, Some(Protocol::UDP)).map_err(numbered)?;
     let byte = [IoSlice::new(&[0])];
     let to = SockaddrStorage::from(at);
     let four;
     let six;
     let through = if at.is_ipv4() {
-        socket.set_ttl_v4(HOPS).map_err(raw)?;
+        socket.set_ttl_v4(HOPS).map_err(numbered)?;
         four = in_pktinfo {
             ipi_ifindex: i32::try_from(index).map_err(|_| Errno::ENODEV)?,
             ipi_spec_dst: in_addr { s_addr: 0 },
@@ -400,7 +407,7 @@ fn out_of(index: u32, at: SocketAddr) -> Result<(), Errno> {
         };
         ControlMessage::Ipv4PacketInfo(&four)
     } else {
-        socket.set_unicast_hops_v6(HOPS).map_err(raw)?;
+        socket.set_unicast_hops_v6(HOPS).map_err(numbered)?;
         six = in6_pktinfo {
             ipi6_addr: in6_addr { s6_addr: [0; 16] },
             ipi6_ifindex: index,
