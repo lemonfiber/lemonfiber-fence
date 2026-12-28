@@ -8,6 +8,9 @@
 //! Only rules in this namespace make the kernel refuse that, and only the guard may set any.
 //! The byte is given one hop, so one that is not refused ends on this machine.
 //!
+//! An interface with an IPv6 address the kernel is still trying out has to be refused as any
+//! other: the address comes into use a moment later, and so would the way out.
+//!
 //! Once the network is held it becomes the program, keeping its process id, its user, its
 //! environment and its capabilities.
 
@@ -19,7 +22,10 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
+use nix::ifaddrs::getifaddrs;
 use nix::libc::{in6_addr, in6_pktinfo, in_addr, in_pktinfo};
+use nix::sys::signal::{SigSet, Signal};
+use nix::sys::signalfd::{SfdFlags, SignalFd};
 use nix::sys::socket::{sendmsg, ControlMessage, MsgFlags, SockaddrStorage};
 use socket2::{Domain, Protocol, Socket, Type};
 
@@ -117,31 +123,119 @@ const EVERYBODY_RUNS: u32 = 0o111;
 enum Sent {
     /// Rules in this namespace refused it.
     Refused,
-    /// The interface leads nowhere near that address.
-    Nowhere,
-    /// It went, or why it did not is not one of the two.
+    /// No route leads there out of the interface.
+    Unrouted,
+    /// The interface has no address yet it could be sent from.
+    Unsourced,
+    /// It went, or why it did not is none of these.
     Unrefused,
 }
 
+/// One byte sent out of one interface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Asked {
+    /// The interface.
+    name: String,
+    /// Whether it was sent over IPv6.
+    six: bool,
+    /// Whether the interface has an address of that kind that reaches beyond its own link,
+    /// one it may not use yet included.
+    addressed: bool,
+    /// What the kernel did with it.
+    sent: Sent,
+}
+
+impl Asked {
+    /// Whether nothing leaves this way, now or once an address the interface has comes into
+    /// use. The kernel names no route over IPv6 out of a network that has none, and assumes
+    /// one over IPv4, so there an interface with an address is refused or not closed.
+    const fn closed(&self) -> bool {
+        match self.sent {
+            Sent::Refused => true,
+            Sent::Unrouted => self.six || !self.addressed,
+            Sent::Unsourced => !self.addressed,
+            Sent::Unrefused => false,
+        }
+    }
+}
+
+/// Why a program was not started.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Unstarted {
+    /// The network was not held in time, and the last reason it was not.
+    Late(String),
+    /// It was told to end while it waited.
+    Ended,
+}
+
 /// Wait until `look` answers that the network is held, for as long as `patience`, a look
-/// every `between`.
+/// every `between`, unless `ended` answers that this is told to end first.
 ///
 /// # Errors
 ///
-/// The last reason it was not, once that long has passed.
+/// Why the program is not to be started.
 pub fn until(
     patience: Duration,
     between: Duration,
     look: &dyn Fn() -> Result<(), String>,
-) -> Result<(), String> {
+    ended: &dyn Fn() -> bool,
+) -> Result<(), Unstarted> {
     let began = Instant::now();
     loop {
-        match look() {
+        let looked = look();
+        if ended() {
+            return Err(Unstarted::Ended);
+        }
+        match looked {
             Ok(()) => return Ok(()),
-            Err(why) if began.elapsed() >= patience => return Err(why),
+            Err(why) if began.elapsed() >= patience => return Err(Unstarted::Late(why)),
             Err(_) => std::thread::sleep(between),
         }
     }
+}
+
+/// Where a signal that ends a program is heard while this waits: the first process of a
+/// container is sent none it does not ask for, so the engine's stop would go unheard.
+///
+/// # Errors
+///
+/// Why none can be heard.
+pub fn listening() -> Result<SignalFd, String> {
+    let ending = ending();
+    ending
+        .thread_block()
+        .and_then(|()| SignalFd::with_flags(&ending, SfdFlags::SFD_NONBLOCK))
+        .map_err(|why| format!("it cannot hear that it is to stop: {why}"))
+}
+
+/// The signals that end a program.
+fn ending() -> SigSet {
+    [
+        Signal::SIGTERM,
+        Signal::SIGINT,
+        Signal::SIGQUIT,
+        Signal::SIGHUP,
+    ]
+    .into_iter()
+    .collect()
+}
+
+/// Hand the signals `listener` heard back, so the program that follows, which keeps what this
+/// one held back, hears them itself.
+///
+/// # Errors
+///
+/// Why they are still held back.
+pub fn handed_back(listener: SignalFd) -> Result<(), String> {
+    drop(listener);
+    ending()
+        .thread_unblock()
+        .map_err(|why| format!("it could not be told to stop: {why}"))
+}
+
+/// Whether `listener` heard a signal that ends a program.
+pub fn told(listener: &SignalFd) -> bool {
+    matches!(listener.read_signal(), Ok(Some(_)))
 }
 
 /// Whether the network `held` waits for is held, over the interfaces listed at `listed`.
@@ -155,16 +249,22 @@ pub fn look(held: &Held, listed: &Path) -> Result<(), String> {
         TcpStream::connect_timeout(&at, ANSWERS)
             .map_err(|why| format!("nothing answers on port {port} yet: {why}"))?;
     }
-    let mut sent = Vec::new();
+    let mut asked = Vec::new();
     for (name, index) in ethernet(listed)? {
         for at in [
             SocketAddr::V4(SocketAddrV4::new(NOBODY_V4, DISCARD)),
             SocketAddr::V6(SocketAddrV6::new(NOBODY_V6, DISCARD, 0, 0)),
         ] {
-            sent.push((name.clone(), kept(out_of(index, at))));
+            let sent = kept(out_of(index, at));
+            asked.push(Asked {
+                name: name.clone(),
+                six: at.is_ipv6(),
+                addressed: addressed(&name, at.is_ipv6())?,
+                sent,
+            });
         }
     }
-    judged(&sent)
+    judged(&asked)
 }
 
 /// Each Ethernet interface listed at `listed`, by name, with its number.
@@ -191,6 +291,31 @@ fn ethernet(listed: &Path) -> Result<Vec<(String, u32)>, String> {
     }
     found.sort();
     Ok(found)
+}
+
+/// Whether the interface `name` has an address reaching beyond its own link, over IPv6 where
+/// `six` and over IPv4 otherwise, one the kernel is still trying out included.
+///
+/// # Errors
+///
+/// Where the namespace's addresses cannot be listed.
+fn addressed(name: &str, six: bool) -> Result<bool, String> {
+    let listed =
+        getifaddrs().map_err(|why| format!("the network's addresses cannot be listed: {why}"))?;
+    Ok(listed
+        .filter(|one| one.interface_name == name)
+        .filter_map(|one| one.address)
+        .any(|address| {
+            let beyond = address
+                .as_sockaddr_in6()
+                .is_some_and(|held| !held.ip().is_unicast_link_local());
+            let four = address.as_sockaddr_in().is_some();
+            if six {
+                beyond
+            } else {
+                four
+            }
+        }))
 }
 
 /// Send one byte to `at` out of the interface numbered `index`, one hop far.
@@ -239,24 +364,27 @@ fn out_of(index: u32, at: SocketAddr) -> Result<(), Errno> {
 const fn kept(answered: Result<(), Errno>) -> Sent {
     match answered {
         Err(Errno::EPERM) => Sent::Refused,
-        Err(Errno::ENETUNREACH | Errno::ENETDOWN | Errno::EADDRNOTAVAIL | Errno::EAFNOSUPPORT) => {
-            Sent::Nowhere
-        }
+        Err(Errno::ENETUNREACH) => Sent::Unrouted,
+        Err(Errno::EADDRNOTAVAIL | Errno::EAFNOSUPPORT) => Sent::Unsourced,
         _ => Sent::Unrefused,
     }
 }
 
-/// Whether `sent`, by interface, shows the network held: something was refused, and nothing
-/// was let go.
+/// Whether `asked` shows the network held: something was refused, and no way out is open or
+/// may yet open.
 ///
 /// # Errors
 ///
 /// Why it does not.
-fn judged(sent: &[(String, Sent)]) -> Result<(), String> {
-    if let Some((name, _)) = sent.iter().find(|(_, one)| *one == Sent::Unrefused) {
-        return Err(format!("the way out of {name} is not refused yet"));
+fn judged(asked: &[Asked]) -> Result<(), String> {
+    if let Some(open) = asked.iter().find(|one| !one.closed()) {
+        let over = if open.six { "IPv6" } else { "IPv4" };
+        return Err(format!(
+            "the way out of {} over {over} is not refused yet",
+            open.name
+        ));
     }
-    if sent.iter().any(|(_, one)| *one == Sent::Refused) {
+    if asked.iter().any(|one| one.sent == Sent::Refused) {
         return Ok(());
     }
     Err("the network has no interface whose way out is refused".to_owned())

@@ -192,14 +192,33 @@ fn wait(given: &[String]) -> ExitCode {
         Err(why) => return refused(&why),
     };
     let listed = std::path::Path::new(waiting::INTERFACES);
-    if let Err(why) = waiting::until(waiting::PATIENCE, waiting::BETWEEN, &|| {
-        waiting::look(&held, listed)
-    }) {
-        eprintln!(
-            "fence: {} was not started, since its network was not held within {} seconds: {why}",
-            held.program,
-            waiting::PATIENCE.as_secs()
-        );
+    let listener = match waiting::listening() {
+        Ok(listener) => listener,
+        Err(why) => {
+            eprintln!("fence: {} was not started, since {why}", held.program);
+            return ExitCode::FAILURE;
+        }
+    };
+    match waiting::until(
+        waiting::PATIENCE,
+        waiting::BETWEEN,
+        &|| waiting::look(&held, listed),
+        &|| waiting::told(&listener),
+    ) {
+        Ok(()) => {}
+        Err(waiting::Unstarted::Ended) => return ExitCode::SUCCESS,
+        Err(waiting::Unstarted::Late(why)) => {
+            eprintln!(
+                "fence: {} was not started, since its network was not held within {} seconds: \
+                 {why}",
+                held.program,
+                waiting::PATIENCE.as_secs()
+            );
+            return ExitCode::FAILURE;
+        }
+    }
+    if let Err(why) = waiting::handed_back(listener) {
+        eprintln!("fence: {} was not started, since {why}", held.program);
         return ExitCode::FAILURE;
     }
     let why = std::process::Command::new(&held.program)

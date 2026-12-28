@@ -67,7 +67,9 @@ IPv6, to a documentation address. Only rules in that network make the kernel ref
 the guard may set any, so a service cannot pretend to it. The byte is given one hop and ends on
 this machine where nothing refuses it. Then it becomes the program, with the same process id,
 user, environment and capabilities. Where the network is not held within 60 seconds it starts
-nothing, says why on standard error and exits with 1.
+nothing, says why on standard error and exits with 1. An interface with an IPv6 address the
+kernel is still trying out counts as one that has it, so it has to be refused as well. Told to
+stop while it waits, it ends at once.
 
 lemonfiber hands it to those services in a volume the engine fills from `/lemonfiber` in this
 image. Run as `fence program` with that volume mounted there, it prints `held` where the volume

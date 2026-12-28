@@ -160,6 +160,67 @@ jobs:
             echo "::error::the program's own exit was ${code}, not 7"
             exit 1
           fi
+      - name: The engine's stop ends it at once while it waits, and reaches the program after
+        run: |
+          set -euo pipefail
+          stopped() {
+            local began; began=$(date +%s)
+            docker stop -t 20 "$1" >/dev/null
+            echo "$1 ended after $(( $(date +%s) - began )) s with $(docker inspect -f '{{.State.ExitCode}}' "$1")"
+            [ $(( $(date +%s) - began )) -lt 8 ]
+          }
+          docker run -d --name fence-waiting --network fence-check --cap-drop ALL \
+            --entrypoint /usr/local/bin/fence fence:check wait - /bin/echo started >/dev/null
+          sleep 2
+          stopped fence-waiting || { echo "::error::a waiting program had to be killed"; exit 1; }
+          [ -z "$(docker logs fence-waiting)" ] || { echo "::error::it was started"; exit 1; }
+          docker run -d --name fence-running --network container:fence-check --cap-drop ALL \
+            --entrypoint /usr/local/bin/fence fence:check wait - \
+            /bin/sh -c 'trap "exit 9" TERM; while true; do sleep 1; done' >/dev/null
+          sleep 3
+          stopped fence-running || { echo "::error::the program had to be killed"; exit 1; }
+          [ "$(docker inspect -f '{{.State.ExitCode}}' fence-running)" = 9 ] || {
+            echo "::error::the program did not hear the engine's stop"; exit 1; }
+          docker rm -fv fence-waiting fence-running >/dev/null
+      # A guard of its own closes IPv4 first and IPv6 six seconds later. The second has only
+      # addresses the kernel is still trying out by then: each is taken away for a newer one
+      # before its trial is over.
+      - name: With an IPv6 address both have to be refused, one still being tried out included
+        run: |
+          set -euo pipefail
+          docker network create --ipv6 --subnet fd00:7::/64 --subnet 172.30.8.0/24 fence-six >/dev/null
+          docker network create --ipv6 --internal --subnet fd00:9::/64 --subnet 172.30.9.0/24 fence-in >/dev/null
+          guard() {
+            docker run -d --name "$1" --network "$2" --cap-drop ALL --cap-add NET_ADMIN \
+              --sysctl net.ipv6.conf.default.accept_dad=1 --entrypoint /bin/sh fence:check -c "$3" >/dev/null
+          }
+          drop='nft add table inet g; nft "add chain inet g o { type filter hook output priority 0; policy accept; }"'
+          waiting() {
+            docker run --rm --network "container:$1" --cap-drop ALL \
+              --entrypoint /usr/local/bin/fence fence:check wait - /bin/date +%s
+          }
+          guard six-late fence-six "$drop; nft add rule inet g o meta nfproto ipv4 oif != lo drop; sleep 6; \
+            date +%s > /closed; nft add rule inet g o meta nfproto ipv6 oif != lo drop; sleep 600"
+          started=$(waiting six-late); closed=$(docker exec six-late cat /closed)
+          echo "IPv6 closed at ${closed}, the program started at ${started}"
+          [ "$started" -ge "$closed" ] || { echo "::error::it started while IPv6 was open"; exit 1; }
+          guard six-trying fence-six "ip -6 addr flush dev eth0 scope global; \
+            ip -6 addr add fd00:7::1000/64 dev eth0; \
+            ip -6 route replace default via fd00:7::1 dev eth0; \
+            $drop; nft add rule inet g o meta nfproto ipv4 oif != lo drop; \
+            n=1000; while [ \$n -lt 1030 ]; do \
+              ip -6 addr add fd00:7::\$((n + 1))/64 dev eth0; ip -6 addr del fd00:7::\$n/64 dev eth0; \
+              n=\$((n + 1)); sleep 0.2; done; \
+            ip -6 addr show dev eth0; ip -6 route show; \
+            date +%s > /closed; nft add rule inet g o meta nfproto ipv6 oif != lo drop; sleep 600"
+          started=$(waiting six-trying); closed=$(docker exec six-trying cat /closed)
+          docker logs six-trying
+          echo "IPv6 closed at ${closed}, the program started at ${started}"
+          [ "$started" -ge "$closed" ] || { echo "::error::it started on an address being tried out"; exit 1; }
+          guard six-inside fence-in "$drop; nft add rule inet g o oif != lo drop; sleep 600"
+          waiting six-inside || { echo "::error::a network with no way out held it back"; exit 1; }
+          docker rm -fv six-late six-trying six-inside >/dev/null
+          docker network rm fence-six fence-in >/dev/null
       - name: A volume filled from the image holds the program, and half of it is told apart
         run: |
           set -euo pipefail
@@ -168,7 +229,8 @@ jobs:
           said=$(held)
           [ "$said" = held ] || { echo "::error::a fresh volume answered '${said}'"; exit 1; }
           said=$(docker run --rm --network container:fence-check --cap-drop ALL --user 1000:1000 \
-            -v fence-program:/lemonfiber:ro --entrypoint /lemonfiber/fence alpine:3.25 \
+            -v fence-program:/lemonfiber:ro --entrypoint /lemonfiber/fence \
+            alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e \
             wait - /bin/echo started)
           [ "$said" = started ] || { echo "::error::another image's program said '${said}'"; exit 1; }
           docker run --rm --network none -v fence-program:/lemonfiber --entrypoint /bin/sh fence:check \

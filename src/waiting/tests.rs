@@ -4,8 +4,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use nix::errno::Errno;
+use nix::sys::signal::{raise, SigSet, Signal};
 
-use super::{ethernet, judged, kept, look, named, until, whole, Held, Sent};
+use super::{
+    addressed, ethernet, handed_back, judged, kept, listening, look, named, told, until, whole,
+    Asked, Held, Sent, Unstarted,
+};
 
 fn given(words: &[&str]) -> Vec<String> {
     words.iter().map(|&word| word.to_owned()).collect()
@@ -67,41 +71,87 @@ fn the_guards_port_and_the_program_are_named() {
     }
 }
 
-/// Only the kernel's own refusal counts as one, and an error nobody expected never does.
+/// Only the kernel's own refusal counts as one, and an interface that is down, or an error
+/// nobody expected, never does.
 #[test]
 fn only_a_refusal_of_the_kernels_own_counts() {
     assert_eq!(kept(Err(Errno::EPERM)), Sent::Refused);
-    for nowhere in [
-        Errno::ENETUNREACH,
-        Errno::ENETDOWN,
-        Errno::EADDRNOTAVAIL,
-        Errno::EAFNOSUPPORT,
-    ] {
-        assert_eq!(kept(Err(nowhere)), Sent::Nowhere);
+    assert_eq!(kept(Err(Errno::ENETUNREACH)), Sent::Unrouted);
+    for unsourced in [Errno::EADDRNOTAVAIL, Errno::EAFNOSUPPORT] {
+        assert_eq!(kept(Err(unsourced)), Sent::Unsourced);
     }
     assert_eq!(kept(Ok(())), Sent::Unrefused);
-    assert_eq!(kept(Err(Errno::EINVAL)), Sent::Unrefused);
-    assert_eq!(kept(Err(Errno::EACCES)), Sent::Unrefused);
+    for unexpected in [Errno::ENETDOWN, Errno::EINVAL, Errno::EACCES] {
+        assert_eq!(kept(Err(unexpected)), Sent::Unrefused);
+    }
 }
 
-/// One way out that is not refused holds the program back, whatever the others do, and so
-/// does a network with no way out at all.
+/// One byte sent out of `name`, over IPv6 where `six`, with an address of that kind where
+/// `addressed`.
+fn asked(name: &str, six: bool, addressed: bool, sent: Sent) -> Asked {
+    Asked {
+        name: name.to_owned(),
+        six,
+        addressed,
+        sent,
+    }
+}
+
+/// An interface whose IPv6 address is still being tried out is no way out that is closed,
+/// however well IPv4 is refused.
+#[test]
+fn an_address_that_comes_into_use_later_has_to_be_refused_first() {
+    let four = asked("eth0", false, true, Sent::Refused);
+    let open = Err("the way out of eth0 over IPv6 is not refused yet".to_owned());
+
+    let trying = asked("eth0", true, true, Sent::Unsourced);
+    assert_eq!(judged(&[four.clone(), trying]), open);
+    let refused = asked("eth0", true, true, Sent::Refused);
+    assert_eq!(judged(&[four.clone(), refused]), Ok(()));
+    let none = asked("eth0", true, false, Sent::Unsourced);
+    assert_eq!(judged(&[four.clone(), none]), Ok(()));
+    let inside = asked("eth0", true, true, Sent::Unrouted);
+    assert_eq!(judged(&[four, inside]), Ok(()));
+}
+
+/// Over IPv4 an interface with an address is refused, whatever else the kernel answers.
+#[test]
+fn an_ipv4_address_has_to_be_refused() {
+    for (sent, addressed, held) in [
+        (Sent::Refused, true, true),
+        (Sent::Unrouted, true, false),
+        (Sent::Unsourced, true, false),
+        (Sent::Unrefused, true, false),
+        (Sent::Unrouted, false, true),
+        (Sent::Unsourced, false, true),
+        (Sent::Unrefused, false, false),
+    ] {
+        let judged = judged(&[
+            asked("eth0", false, true, Sent::Refused),
+            asked("eth1", false, addressed, sent),
+        ]);
+        assert_eq!(judged.is_ok(), held, "{sent:?} {addressed}");
+    }
+}
+
+/// A network with no way out that is refused was closed by nobody.
 #[test]
 fn a_network_is_held_where_something_is_refused_and_nothing_let_go() {
-    let one = |name: &str, sent| (name.to_owned(), sent);
-    assert_eq!(
-        judged(&[one("eth0", Sent::Refused), one("eth1", Sent::Nowhere)]),
-        Ok(())
-    );
-    assert_eq!(
-        judged(&[one("eth0", Sent::Refused), one("eth1", Sent::Unrefused)]),
-        Err("the way out of eth1 is not refused yet".to_owned())
-    );
-    for nothing in [&[][..], &[one("eth0", Sent::Nowhere)]] {
+    for nothing in [&[][..], &[asked("eth0", false, false, Sent::Unrouted)]] {
         assert_eq!(
             judged(nothing),
             Err("the network has no interface whose way out is refused".to_owned())
         );
+    }
+}
+
+/// The addresses of an interface are the kernel's own: loopback has one of IPv4, and an
+/// interface that is not there has none.
+#[test]
+fn an_interfaces_addresses_are_read_from_the_kernel() {
+    assert_eq!(addressed("lo", false), Ok(true));
+    for six in [false, true] {
+        assert_eq!(addressed("nothing0", six), Ok(false));
     }
 }
 
@@ -162,19 +212,47 @@ fn it_waits_until_the_network_is_held_or_says_why_it_was_not() {
             Err("not yet".to_owned())
         }
     };
+    let never = || false;
     assert_eq!(
-        until(Duration::from_mins(1), Duration::ZERO, &third),
+        until(Duration::from_mins(1), Duration::ZERO, &third, &never),
         Ok(())
     );
     assert_eq!(looks.get(), 3);
+    let not_yet = || Err("not yet".to_owned());
     assert_eq!(
-        until(
-            Duration::ZERO,
-            Duration::ZERO,
-            &|| Err("not yet".to_owned())
-        ),
-        Err("not yet".to_owned())
+        until(Duration::ZERO, Duration::ZERO, &not_yet, &never),
+        Err(Unstarted::Late("not yet".to_owned()))
     );
+}
+
+/// Told to end, it ends at once and starts nothing, even where the network is held by then.
+#[test]
+fn it_ends_where_it_is_told_to_while_it_waits() {
+    for look in [Ok(()), Err("not yet".to_owned())] {
+        assert_eq!(
+            until(
+                Duration::from_mins(1),
+                Duration::ZERO,
+                &|| look.clone(),
+                &|| true
+            ),
+            Err(Unstarted::Ended)
+        );
+    }
+}
+
+/// The engine's stop is heard where a program would never have asked for it.
+#[test]
+fn a_signal_that_ends_a_program_is_heard() {
+    let heard = listening().map(|listener| {
+        let before = told(&listener);
+        let raised = raise(Signal::SIGTERM).is_ok();
+        let heard = (before, raised, told(&listener), told(&listener));
+        (heard, handed_back(listener))
+    });
+    assert_eq!(heard, Ok(((false, true, true, false), Ok(()))));
+    let held_back = SigSet::thread_get_mask().map(|mask| mask.contains(Signal::SIGTERM));
+    assert_eq!(held_back, Ok(false));
 }
 
 /// The program in the volume is this image's to the byte, and one everybody may run.
