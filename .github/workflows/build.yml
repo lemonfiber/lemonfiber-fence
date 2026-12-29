@@ -860,16 +860,23 @@ jobs:
               began=$(date +%s%N); code=0
               said=$(tried "$guard" "$key" "$port" 2> "$RUNNER_TEMP/complained") || code=$?
               took=$(( ($(date +%s%N) - began) / 1000000 ))
+              held=$(cat "$keys/$key"); shown=$(docker inspect tried)
+              complained=$(cat "$RUNNER_TEMP/complained")
+              docker rm -fv tried >/dev/null
+              leaked=
+              case "$shown" in *"$held"*) leaked="what the engine says of its container";; esac
+              case "$said" in *"$held"*) leaked="its answer";; esac
+              case "$complained" in *"$held"*) leaked="what it complained of";; esac
+              if [ -n "$leaked" ]; then
+                echo "::error::the key $guard was tried with is in $leaked"; failed=1
+                continue
+              fi
               echo "$guard, key $key, port $port: '${said}', exit $code, $took ms"
+              echo "$complained"
               [ "$took" -lt 90000 ] || { echo "::error::$guard was tried for $took ms, asked for 60 s"; failed=1; }
-              cat "$RUNNER_TEMP/complained"
               if [ "$expected" = taken ]; then wanted='taken 203.0.113.10'; else wanted='silent: *'; fi
               # shellcheck disable=SC2053
               [[ "$said" == $wanted ]] || { echo "::error::$guard answered '${said}', not '${wanted}'"; failed=1; }
-              if docker inspect tried | grep -qF "$(cat "$keys/$key")"; then
-                echo "::error::the engine shows the key $guard was tried with"; failed=1
-              fi
-              docker rm -fv tried >/dev/null
             done
           done
           exit "$failed"
