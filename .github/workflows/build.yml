@@ -795,7 +795,8 @@ jobs:
           sudo ip netns exec vpn iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN \
             -j TCPMSS --clamp-mss-to-pmtu
           cat > "$RUNNER_TEMP/who.py" <<'P'
-          from http.server import BaseHTTPRequestHandler, HTTPServer
+          from http.server import BaseHTTPRequestHandler
+          from socketserver import TCPServer
           class Who(BaseHTTPRequestHandler):
               def do_GET(self):
                   body = self.client_address[0].encode()
@@ -803,11 +804,10 @@ jobs:
                   self.send_header("Content-Length", str(len(body)))
                   self.end_headers()
                   self.wfile.write(body)
-          HTTPServer(("198.51.100.10", 8080), Who).serve_forever()
+          TCPServer(("198.51.100.10", 8080), Who).serve_forever()
           P
           sudo ip netns exec far sh -c "exec python3 '$RUNNER_TEMP/who.py' > '$RUNNER_TEMP/who.log' 2>&1" &
-          sleep 2
-          said=$(curl -fsS -m 5 http://198.51.100.10:8080/)
+          said=$(curl -fsS -m 30 --retry 20 --retry-delay 1 --retry-connrefused http://198.51.100.10:8080/)
           [ "$said" = 198.51.100.1 ] || { echo "::error::this machine is answered '${said}'"; exit 1; }
       - name: A login that holds is taken, one that does not is silent, and neither is shown
         run: |
@@ -860,4 +860,4 @@ jobs:
           exit "$failed"
       - name: What answered, where one did not come out as expected
         if: failure()
-        run: cat "$RUNNER_TEMP/who.log"
+        run: sudo cat "$RUNNER_TEMP/who.log"
