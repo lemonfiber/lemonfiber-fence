@@ -22,6 +22,12 @@
 //! host, and why a fence would let nothing through to it where it would not, and installs
 //! nothing. Run as `fence reach <port>`, it opens one connection to that address on that
 //! port, sends nothing, and prints `reached`, or `unreached` and why. Run as `fence
+//! program`, it prints `held` where the volume mounted at `/lemonfiber` holds this very
+//! program and why not where it does not. Run as `fence
+//! resolver`, it prints `refused` where the rules of its network refuse the engine's own
+//! resolver, and `open` and why where they do not. Run as `fence
+//! wait <port> <resolver> <program> <argument>…`, it waits until the network it was started in refuses
+//! everything its guard does not carry, and becomes the program. Run as `fence
 //! render-group`, it prints the id of the group owning the host's
 //! render devices, or nothing where there are none, and installs nothing. Run as `fence
 //! ask <method> <port> <path>`, it asks the service on `127.0.0.1` at that port, prints
@@ -39,7 +45,9 @@ mod refusals;
 mod render_group;
 mod resolving;
 mod rules;
+mod waiting;
 
+use std::os::unix::process::CommandExt as _;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -91,6 +99,13 @@ fn main() -> ExitCode {
             }
         },
         Some("reach") => reach(&std::env::args().skip(2).collect::<Vec<_>>()),
+        Some("program") => probe(
+            std::env::current_exe()
+                .map_err(|why| format!("this program cannot be found: {why}"))
+                .and_then(|here| waiting::whole(&here, std::path::Path::new(waiting::PROGRAM))),
+        ),
+        Some("resolver") => resolver(),
+        Some("wait") => wait(&std::env::args().skip(2).collect::<Vec<_>>()),
         Some("render-group") => match render_group::asked(&render_group::listed) {
             Ok(group) => {
                 if let Some(group) = group {
@@ -129,7 +144,7 @@ fn main() -> ExitCode {
             eprintln!(
                 "fence: {other:?} is not a command; run it with none, with `stack`, with \
                  `health`, with `nftables`, with `addresses`, with `gateway`, with \
-                 `reach`, with `render-group` or with `ask`"
+                 `reach`, with `program`, with `resolver`, with `wait`, with `render-group` or with `ask`"
             );
             ExitCode::from(2)
         }
@@ -168,6 +183,69 @@ fn reach(given: &[String]) -> ExitCode {
                 hosts().and_then(|file| reaching::reached(&file, port, reaching::PATIENCE));
             println!("{}", reaching::said(&reached));
             ExitCode::from(u8::from(reached.is_err()))
+        }
+    }
+}
+
+/// Become the program `given` names once the network it was started in is held, or say why it
+/// was not held in time and start nothing.
+fn wait(given: &[String]) -> ExitCode {
+    let held = match waiting::named(given) {
+        Ok(held) => held,
+        Err(why) => return refused(&why),
+    };
+    let listed = std::path::Path::new(waiting::INTERFACES);
+    let listener = match waiting::listening() {
+        Ok(listener) => listener,
+        Err(why) => {
+            eprintln!("fence: not started: {}: {why}", held.program);
+            return ExitCode::FAILURE;
+        }
+    };
+    let pace = waiting::Pace {
+        patience: waiting::PATIENCE,
+        aloud: waiting::ALOUD,
+        between: waiting::BETWEEN,
+    };
+    match waiting::until(
+        pace,
+        &|| waiting::look(&held, listed),
+        &|| waiting::told(&listener),
+        &|why| eprintln!("fence: not started yet: {} waits: {why}", held.program),
+    ) {
+        Ok(false) => {}
+        Ok(true) => eprintln!("fence: started: {}", held.program),
+        Err(waiting::Unstarted::Ended) => return ExitCode::SUCCESS,
+        Err(waiting::Unstarted::Late(why)) => {
+            eprintln!(
+                "fence: not started: {} waited {} seconds for its network to be held: {why}",
+                held.program,
+                waiting::PATIENCE.as_secs()
+            );
+            return ExitCode::FAILURE;
+        }
+    }
+    if let Err(why) = waiting::handed_back(listener) {
+        eprintln!("fence: not started: {}: {why}", held.program);
+        return ExitCode::FAILURE;
+    }
+    let why = std::process::Command::new(&held.program)
+        .args(&held.arguments)
+        .exec();
+    eprintln!("fence: {} cannot be started: {why}", held.program);
+    ExitCode::FAILURE
+}
+
+/// Say whether the rules of this network refuse the engine's own resolver.
+fn resolver() -> ExitCode {
+    match waiting::resolver() {
+        Ok(()) => {
+            println!("{}", waiting::REFUSED);
+            ExitCode::SUCCESS
+        }
+        Err(why) => {
+            println!("open: {why}");
+            ExitCode::FAILURE
         }
     }
 }

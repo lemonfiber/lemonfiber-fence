@@ -58,6 +58,29 @@ gives `host.docker.internal` that one IPv4 address, and only where the address i
 `10.0.0.0/8`, `100.64.0.0/10`, `172.16.0.0/12`, `192.168.0.0/16`, or `0.0.0.0/8` but its first.
 Otherwise it stays closed, holds every other rule, and says why on standard error.
 
+Run as `fence wait <port> <resolver> <program> <argument>…`, it guards nothing and starts a program late.
+lemonfiber writes it ahead of the start of a service that runs inside another's network, such as
+a torrent client behind a VPN, because after a restart of its own the engine starts the two at
+once. It waits until the guard answers on that port, or on none where `-` is given, and until the
+kernel itself refuses one byte sent out of each Ethernet interface of the network, over IPv4 and
+IPv6, to a documentation address. Only rules in that network make the kernel refuse it, and only
+the guard may set any, so a service cannot pretend to it. The byte is given one hop and ends on
+this machine where nothing refuses it. Then it becomes the program, with the same process id,
+user, environment and capabilities. Where the network is not held within 60 seconds it starts
+nothing, says why on standard error and exits with 1. An interface with an IPv6 address the
+kernel is still trying out counts as one that has it, so it has to be refused as well. Told to
+stop while it waits, it ends at once. After five seconds it says on standard error
+that the program is not started yet and why, and that it started once it did.
+
+A guard may end on rules it reads from a file, the last of them refusing the engine's own
+resolver at `127.0.0.11`, which asks from the machine itself. Where `<resolver>` is
+`no-resolver`, that refusal is waited for as well; `-` says the guard has no such rule. Run as
+`fence resolver`, it says the same of the network it is in: `refused`, or `open` and why.
+
+lemonfiber hands it to those services in a volume the engine fills from `/lemonfiber` in this
+image. Run as `fence program` with that volume mounted there, it prints `held` where the volume
+holds this very program, whole and runnable by everybody, and why not where it does not.
+
 Asked to report its refusals, a fence held inside the stack also holds a let-through: each
 name it is handed with a port, looked up once at start in the namespace's own `/etc/hosts`.
 A new TCP connection to each address that file gives the name passes on that port alone,
