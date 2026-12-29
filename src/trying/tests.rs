@@ -184,12 +184,9 @@ fn the_guards_refusal_is_looked_for_in_everything_it_writes() {
     assert_eq!(told.get(), 1);
     let mut left = String::new();
     assert_eq!(reader.read_to_string(&mut left).ok(), Some(0));
-    read(BufReader::new(written.as_bytes()), None, &tell);
-    read(
-        BufReader::new(&b"all is well\n"[..]),
-        Some("AUTH_FAILED"),
-        &tell,
-    );
+    read(&mut BufReader::new(written.as_bytes()), None, &tell);
+    let well = &b"all is well\n"[..];
+    read(&mut BufReader::new(well), Some("AUTH_FAILED"), &tell);
     assert_eq!(told.get(), 1);
 }
 

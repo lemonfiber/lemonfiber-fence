@@ -223,16 +223,12 @@ pub fn came_to(
 }
 
 /// Read `written` to its end, and `tell` once where a line of it holds `refusal`.
-pub fn read(mut written: impl BufRead, refusal: Option<&str>, tell: &dyn Fn()) {
+pub fn read(written: &mut dyn BufRead, refusal: Option<&str>, tell: &dyn Fn()) {
     let mut told = false;
     let mut line = Vec::new();
     loop {
         line.clear();
-        match written
-            .by_ref()
-            .take(LINE_MOST)
-            .read_until(b'\n', &mut line)
-        {
+        match (&mut *written).take(LINE_MOST).read_until(b'\n', &mut line) {
             Ok(0) | Err(_) => return,
             Ok(_) => {
                 let holds =
@@ -283,9 +279,9 @@ fn fetched(program: &str, address: &str) -> Result<String, String> {
     if let Some(answer) = child.stdout.take() {
         let _ = answer.take(ANSWER_MOST).read_to_end(&mut body);
     }
-    let ended = child.wait().map_err(|why| why.to_string())?;
+    let ended = child.wait().is_ok_and(|ended| ended.success());
     let cut = body.len() as u64 == ANSWER_MOST;
-    if body.is_empty() || !(cut || ended.success()) {
+    if body.is_empty() || !(cut || ended) {
         return Err(format!("{address} did not answer through the tunnel"));
     }
     Ok(String::from_utf8_lossy(&body).into_owned())

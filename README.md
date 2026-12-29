@@ -92,7 +92,7 @@ with the image's own `wget`, until one answers with the address it was asked fro
 counts only where every other way out is refused after it as well. It prints one line: `taken`
 with the address the tunnel comes out at, or alone where what answered was no address; `refused`
 where a line the guard wrote holds `<refusal>`, which is `-` for a guard that writes none; and
-`silent: ` with the last reason once `<seconds>` have passed. A wrong WireGuard key and a server
+`silent` with the last reason once `<seconds>` have passed. A wrong WireGuard key and a server
 that is not there are both silent, since WireGuard answers neither. Nothing the guard writes is
 passed on. It then tells the guard to end, whether or not lemonfiber is still there.
 

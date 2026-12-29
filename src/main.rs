@@ -306,7 +306,7 @@ fn tried(given: &[String]) -> ExitCode {
     let telling = std::sync::Arc::clone(&heard);
     let refusal = watched.refusal.clone();
     std::thread::spawn(move || {
-        trying::read(std::io::stdin().lock(), refusal.as_deref(), &|| {
+        trying::read(&mut std::io::stdin().lock(), refusal.as_deref(), &|| {
             telling.store(true, std::sync::atomic::Ordering::Release);
         });
     });
