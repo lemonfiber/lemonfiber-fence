@@ -81,6 +81,21 @@ lemonfiber hands it to those services in a volume the engine fills from `/lemonf
 image. Run as `fence program` with that volume mounted there, it prints `held` where the volume
 holds this very program, whole and runnable by everybody, and why not where it does not.
 
+Run as `fence try <seconds> <refusal> <address>… -- <program> <argument>…`, it tries a VPN login
+in the guard's own image. lemonfiber runs it once, in a throwaway container of that image, with
+the volume above mounted, before it keeps the login. The login is read from standard input, each
+setting `NAME=value` and ended by a zero byte, so it is in no argument and in nothing the engine
+says of the container. The fence starts itself beside the guard and becomes the program, which
+stays the container's first process. What runs beside it asks the kernel, as `fence wait` does,
+whether every way out but the tunnel is refused, and only then fetches each `<address>` in turn
+with the image's own `wget`, until one answers with the address it was asked from. An answer
+counts only where every other way out is refused after it as well. It prints one line: `taken`
+with the address the tunnel comes out at, or alone where what answered was no address; `refused`
+where a line the guard wrote holds `<refusal>`, which is `-` for a guard that writes none; and
+`silent: ` with the last reason once `<seconds>` have passed. A wrong WireGuard key and a server
+that is not there are both silent, since WireGuard answers neither. Nothing the guard writes is
+passed on. It then tells the guard to end, whether or not lemonfiber is still there.
+
 Asked to report its refusals, a fence held inside the stack also holds a let-through: each
 name it is handed with a port, looked up once at start in the namespace's own `/etc/hosts`.
 A new TCP connection to each address that file gives the name passes on that port alone,

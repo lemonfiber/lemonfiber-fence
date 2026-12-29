@@ -308,6 +308,15 @@ pub fn look(held: &Held, listed: &Path) -> Result<(), String> {
     if held.resolver {
         resolver().map_err(|why| format!("the engine's own resolver is not refused yet: {why}"))?;
     }
+    self::held(listed)
+}
+
+/// Whether every way out of this network over the interfaces listed at `listed` is refused.
+///
+/// # Errors
+///
+/// Why one is not, or was not shown to be.
+pub fn held(listed: &Path) -> Result<(), String> {
     let mut asked = Vec::new();
     for (name, index) in ethernet(listed)? {
         for at in [
