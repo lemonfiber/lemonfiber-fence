@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::os::unix::fs::PermissionsExt as _;
 use std::time::Duration;
 
-use super::{asked, came_to, named, read, settings, watched, CameTo, Try, Watched};
+use super::{asked, came_to, fetched, named, read, settings, watched, CameTo, Try, Watched};
 
 /// `words` as they stand on a command line.
 fn words(words: &[&str]) -> Vec<String> {
@@ -207,7 +207,7 @@ fn program(name: &str, script: &str) -> std::io::Result<(String, std::path::Path
 fn each_address_is_asked_in_turn_until_one_answers() -> std::io::Result<()> {
     let (fetch, directory) = program(
         "turn",
-        "case \"$4\" in\n\
+        "case \"$6\" in\n\
          *silent*) exit 1;;\n\
          *empty*) exit 0;;\n\
          *page*) echo '<html>';;\n\
@@ -230,5 +230,18 @@ fn each_address_is_asked_in_turn_until_one_answers() -> std::io::Result<()> {
     assert!(ask(&[]).is_err());
     let missing = asked("/nowhere/fetch", &words(&["https://one.example"]));
     assert!(missing.is_err_and(|why| why.contains("cannot be started")));
+    std::fs::remove_dir_all(directory)
+}
+
+/// A program that goes on asking past its time is ended, and what it asked did not answer.
+#[test]
+fn a_fetch_that_outlasts_its_time_is_ended() -> std::io::Result<()> {
+    let (fetch, directory) = program("outlasting", "exec sleep 30")?;
+    let began = std::time::Instant::now();
+
+    let answered = fetched(&fetch, "https://stuck.example", Duration::from_millis(50));
+
+    assert!(answered.is_err_and(|why| why.contains("did not answer")));
+    assert!(began.elapsed() < Duration::from_secs(10));
     std::fs::remove_dir_all(directory)
 }

@@ -795,8 +795,9 @@ jobs:
           sudo ip netns exec vpn iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN \
             -j TCPMSS --clamp-mss-to-pmtu
           cat > "$RUNNER_TEMP/who.py" <<'P'
+          import ssl, sys
           from http.server import BaseHTTPRequestHandler
-          from socketserver import TCPServer
+          from socketserver import ThreadingTCPServer
           class Who(BaseHTTPRequestHandler):
               def do_GET(self):
                   body = self.client_address[0].encode()
@@ -804,10 +805,20 @@ jobs:
                   self.send_header("Content-Length", str(len(body)))
                   self.end_headers()
                   self.wfile.write(body)
-          TCPServer(("198.51.100.10", 8080), Who).serve_forever()
+          server = ThreadingTCPServer(("198.51.100.10", 8443), Who)
+          over = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+          over.load_cert_chain(sys.argv[1], sys.argv[2])
+          server.socket = over.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+          server.serve_forever()
           P
-          sudo ip netns exec far sh -c "exec python3 '$RUNNER_TEMP/who.py' > '$RUNNER_TEMP/who.log' 2>&1" &
-          said=$(curl -fsS -m 30 --retry 20 --retry-delay 1 --retry-connrefused http://198.51.100.10:8080/)
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 \
+            -subj /CN=who.example -addext subjectAltName=DNS:who.example \
+            -keyout who.key -out "$RUNNER_TEMP/who.crt" 2>/dev/null
+          chmod 644 "$RUNNER_TEMP/who.crt"
+          sudo ip netns exec far sh -c "exec python3 '$RUNNER_TEMP/who.py' '$RUNNER_TEMP/who.crt' \
+            '$RUNNER_TEMP/keys/who.key' > '$RUNNER_TEMP/who.log' 2>&1" &
+          said=$(curl -fsS -m 30 --retry 20 --retry-delay 1 --retry-connrefused \
+            --cacert "$RUNNER_TEMP/who.crt" --resolve who.example:8443:198.51.100.10 https://who.example:8443/)
           [ "$said" = 198.51.100.1 ] || { echo "::error::this machine is answered '${said}'"; exit 1; }
       - name: A login that holds is taken, one that does not is silent, and neither is shown
         run: |
@@ -838,7 +849,9 @@ jobs:
               --cap-add SETGID --cap-add SETUID --cap-add NET_RAW --device /dev/net/tun \
               --sysctl net.ipv4.conf.all.src_valid_mark=1 --tmpfs /config --tmpfs /run:exec \
               --log-driver none -v fence-program:/lemonfiber:ro --entrypoint /lemonfiber/fence \
-              "$image" try 60 - http://198.51.100.10:8080/ -- "$start"
+              --add-host who.example:198.51.100.10 \
+              -v "$RUNNER_TEMP/who.crt:/etc/ssl/certs/ca-certificates.crt:ro" \
+              "$image" try 60 - https://who.example:8443/ -- "$start"
           }
           failed=0
           for guard in gluetun wireguard; do
@@ -846,7 +859,9 @@ jobs:
               read -r key port expected <<<"$case"
               began=$(date +%s%N); code=0
               said=$(tried "$guard" "$key" "$port" 2> "$RUNNER_TEMP/complained") || code=$?
-              echo "$guard, key $key, port $port: '${said}', exit $code, $(( ($(date +%s%N) - began) / 1000000 )) ms"
+              took=$(( ($(date +%s%N) - began) / 1000000 ))
+              echo "$guard, key $key, port $port: '${said}', exit $code, $took ms"
+              [ "$took" -lt 90000 ] || { echo "::error::$guard was tried for $took ms, asked for 60 s"; failed=1; }
               cat "$RUNNER_TEMP/complained"
               if [ "$expected" = taken ]; then wanted='taken 203.0.113.10'; else wanted='silent: *'; fi
               # shellcheck disable=SC2053

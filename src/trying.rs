@@ -16,6 +16,7 @@
 use std::io::{BufRead, Read};
 use std::net::IpAddr;
 use std::process::{Command, Stdio};
+use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
 /// What separates the addresses asked from the program the fence becomes.
@@ -36,8 +37,12 @@ const LINE_MOST: u64 = 16 * 1024;
 /// The most of an answer that is read: an address and nothing longer.
 const ANSWER_MOST: u64 = 256;
 
-/// How long an address is given to answer, in seconds.
+/// How long an address is given for each step of its answer, in seconds.
 const ANSWERS_WITHIN: &str = "5";
+
+/// How long an address is given for its whole answer, whatever the program that fetches it
+/// makes of the time it is told.
+const GIVEN_UP_AFTER: Duration = Duration::from_secs(10);
 
 /// How long is waited between one look and the next.
 pub const BETWEEN: Duration = Duration::from_millis(200);
@@ -252,7 +257,7 @@ pub fn read(written: &mut dyn BufRead, refusal: Option<&str>, tell: &dyn Fn()) {
 pub fn asked(program: &str, addresses: &[String]) -> Result<Option<IpAddr>, String> {
     let mut why = "no address was named to ask".to_owned();
     for address in addresses {
-        match fetched(program, address) {
+        match fetched(program, address, GIVEN_UP_AFTER) {
             Ok(body) => return Ok(body.trim().parse().ok()),
             Err(because) => why = because,
         }
@@ -260,14 +265,14 @@ pub fn asked(program: &str, addresses: &[String]) -> Result<Option<IpAddr>, Stri
     Err(why)
 }
 
-/// What `address` answered `program`.
+/// What `address` answered `program`, which is ended where that takes longer than `within`.
 ///
 /// # Errors
 ///
 /// Why nothing came.
-fn fetched(program: &str, address: &str) -> Result<String, String> {
+fn fetched(program: &str, address: &str, within: Duration) -> Result<String, String> {
     let mut child = Command::new(program)
-        .args(["-T", ANSWERS_WITHIN, "-qO-", address])
+        .args(["-t", "1", "-T", ANSWERS_WITHIN, "-qO-", address])
         .env_clear()
         .env("PATH", PROGRAMS)
         .stdin(Stdio::null())
@@ -275,10 +280,18 @@ fn fetched(program: &str, address: &str) -> Result<String, String> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|why| format!("{program} cannot be started: {why}"))?;
-    let mut body = Vec::new();
+    let (tell, told) = channel();
     if let Some(answer) = child.stdout.take() {
-        let _ = answer.take(ANSWER_MOST).read_to_end(&mut body);
+        std::thread::spawn(move || {
+            let mut body = Vec::new();
+            let _ = answer.take(ANSWER_MOST).read_to_end(&mut body);
+            tell.send(body)
+        });
     }
+    let body = told.recv_timeout(within).unwrap_or_else(|_| {
+        let _ = child.kill();
+        Vec::new()
+    });
     let ended = child.wait().is_ok_and(|ended| ended.success());
     let cut = body.len() as u64 == ANSWER_MOST;
     if body.is_empty() || !(cut || ended) {
