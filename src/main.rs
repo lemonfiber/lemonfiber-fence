@@ -8,7 +8,9 @@
 //! questions itself, passing on only those for the stack's names it is handed; asked to
 //! report its refusals, it also holds the let-through it is handed and writes a line for
 //! each question and connection it refuses. It exits where any of that fails, so the
-//! service written behind it never starts in a namespace the rules do not hold. Run as
+//! service written behind it never starts in a namespace the rules do not hold. Handed the
+//! core's address and port, either lets a new TCP connection through to them and to nothing
+//! else its rules refuse, where its hosts file gives the engine's host that address. Run as
 //! `fence health`, it asks the kernel whether any of its rulesets is still in force whole.
 //! Run as `fence nftables`, it puts the rules refusing every private address in place
 //! under a table of its own, reads them back and takes them away again, and prints `held`
@@ -16,7 +18,17 @@
 //! it does the same with the rules holding a service inside the stack and reporting its
 //! refusals, listening for them first. Run as `fence
 //! addresses`, it prints the addresses of the host whose network it is on and installs
-//! nothing. Run as `fence render-group`, it prints the id of the group owning the host's
+//! nothing. Run as `fence gateway`, it prints the address its hosts file gives the engine's
+//! host, and why a fence would let nothing through to it where it would not, and installs
+//! nothing. Run as `fence reach <port>`, it opens one connection to that address on that
+//! port, sends nothing, and prints `reached`, or `unreached` and why. Run as `fence
+//! program`, it prints `held` where the volume mounted at `/lemonfiber` holds this very
+//! program and why not where it does not. Run as `fence
+//! resolver`, it prints `refused` where the rules of its network refuse the engine's own
+//! resolver, and `open` and why where they do not. Run as `fence
+//! wait <port> <resolver> <program> <argument>…`, it waits until the network it was started in refuses
+//! everything its guard does not carry, and becomes the program. Run as `fence
+//! render-group`, it prints the id of the group owning the host's
 //! render devices, or nothing where there are none, and installs nothing. Run as `fence
 //! ask <method> <port> <path>`, it asks the service on `127.0.0.1` at that port, prints
 //! its status, its `content-type` and its body, and installs nothing.
@@ -26,12 +38,16 @@ mod applying;
 mod ask;
 mod discovery;
 mod names;
+mod opening;
 mod passes;
+mod reaching;
 mod refusals;
 mod render_group;
 mod resolving;
 mod rules;
+mod waiting;
 
+use std::os::unix::process::CommandExt as _;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -72,6 +88,24 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("gateway") => match hosts().and_then(|file| opening::answered(&file)) {
+            Ok(answer) => {
+                print!("{answer}");
+                ExitCode::SUCCESS
+            }
+            Err(why) => {
+                println!("{why}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("reach") => reach(&std::env::args().skip(2).collect::<Vec<_>>()),
+        Some("program") => probe(
+            std::env::current_exe()
+                .map_err(|why| format!("this program cannot be found: {why}"))
+                .and_then(|here| waiting::whole(&here, std::path::Path::new(waiting::PROGRAM))),
+        ),
+        Some("resolver") => resolver(),
+        Some("wait") => wait(&std::env::args().skip(2).collect::<Vec<_>>()),
         Some("render-group") => match render_group::asked(&render_group::listed) {
             Ok(group) => {
                 if let Some(group) = group {
@@ -109,8 +143,8 @@ fn main() -> ExitCode {
         Some(other) => {
             eprintln!(
                 "fence: {other:?} is not a command; run it with none, with `stack`, with \
-                 `health`, with `nftables`, with `addresses`, with `render-group` or with \
-                 `ask`"
+                 `health`, with `nftables`, with `addresses`, with `gateway`, with \
+                 `reach`, with `program`, with `resolver`, with `wait`, with `render-group` or with `ask`"
             );
             ExitCode::from(2)
         }
@@ -136,13 +170,96 @@ fn probe(probed: Result<(), String>) -> ExitCode {
     }
 }
 
+/// Print whether the core is reached on the one port `given` names.
+fn reach(given: &[String]) -> ExitCode {
+    let port = match given {
+        [port] => reaching::named(Some(port)),
+        _ => reaching::named(None),
+    };
+    match port {
+        Err(why) => refused(&why),
+        Ok(port) => {
+            let reached =
+                hosts().and_then(|file| reaching::reached(&file, port, reaching::PATIENCE));
+            println!("{}", reaching::said(&reached));
+            ExitCode::from(u8::from(reached.is_err()))
+        }
+    }
+}
+
+/// Become the program `given` names once the network it was started in is held, or say why it
+/// was not held in time and start nothing.
+fn wait(given: &[String]) -> ExitCode {
+    let held = match waiting::named(given) {
+        Ok(held) => held,
+        Err(why) => return refused(&why),
+    };
+    let listed = std::path::Path::new(waiting::INTERFACES);
+    let listener = match waiting::listening() {
+        Ok(listener) => listener,
+        Err(why) => {
+            eprintln!("fence: not started: {}: {why}", held.program);
+            return ExitCode::FAILURE;
+        }
+    };
+    let pace = waiting::Pace {
+        patience: waiting::PATIENCE,
+        aloud: waiting::ALOUD,
+        between: waiting::BETWEEN,
+    };
+    match waiting::until(
+        pace,
+        &|| waiting::look(&held, listed),
+        &|| waiting::told(&listener),
+        &|why| eprintln!("fence: not started yet: {} waits: {why}", held.program),
+    ) {
+        Ok(false) => {}
+        Ok(true) => eprintln!("fence: started: {}", held.program),
+        Err(waiting::Unstarted::Ended) => return ExitCode::SUCCESS,
+        Err(waiting::Unstarted::Late(why)) => {
+            eprintln!(
+                "fence: not started: {} waited {} seconds for its network to be held: {why}",
+                held.program,
+                waiting::PATIENCE.as_secs()
+            );
+            return ExitCode::FAILURE;
+        }
+    }
+    if let Err(why) = waiting::handed_back(listener) {
+        eprintln!("fence: not started: {}: {why}", held.program);
+        return ExitCode::FAILURE;
+    }
+    let why = std::process::Command::new(&held.program)
+        .args(&held.arguments)
+        .exec();
+    eprintln!("fence: {} cannot be started: {why}", held.program);
+    ExitCode::FAILURE
+}
+
+/// Say whether the rules of this network refuse the engine's own resolver.
+fn resolver() -> ExitCode {
+    match waiting::resolver() {
+        Ok(()) => {
+            println!("{}", waiting::REFUSED);
+            ExitCode::SUCCESS
+        }
+        Err(why) => {
+            println!("open: {why}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// Put the rules refusing every private address in place, then hold the namespace.
 fn fence() -> ExitCode {
-    match handed(rules::HOST_ADDRESSES).and_then(|said| rules::host_addresses(said.as_deref())) {
-        Ok(hosts) => holding(
-            &rules::ruleset(rules::TABLE, &hosts),
+    let addresses =
+        handed(rules::HOST_ADDRESSES).and_then(|said| rules::host_addresses(said.as_deref()));
+    match addresses.and_then(|addresses| Ok((addresses, core()?))) {
+        Ok((addresses, core)) => holding(
+            &rules::ruleset(rules::TABLE, &addresses, core.held()),
             applying::Held::Refusing,
             "the namespace refuses every private address",
+            &core,
         ),
         Err(why) => refused(&why),
     }
@@ -153,30 +270,26 @@ fn fence() -> ExitCode {
 /// rules go in, holds the let-through and drops the discovery it is handed, answers the
 /// names beneath each suffix of the let-through itself, and ends where the log stops.
 fn held_inside() -> ExitCode {
-    let hosts =
+    let addresses =
         handed(rules::HOST_ADDRESSES).and_then(|said| rules::host_addresses(said.as_deref()));
     let networks = handed(rules::NETWORKS).and_then(|said| rules::networks(said.as_deref()));
     let names = handed(names::NAMES).and_then(|said| names::names(said.as_deref()));
     let reported = handed(refusals::REPORTED).and_then(|said| refusals::reported(said.as_deref()));
-    let through = handed(passes::PASSES).and_then(|said| {
-        passes::passes(said.as_deref(), &|| {
-            std::fs::read_to_string(passes::HOSTS)
-                .map_err(|why| format!("{} cannot be read: {why}", passes::HOSTS))
-        })
-    });
+    let through = handed(passes::PASSES).and_then(|said| passes::passes(said.as_deref(), &hosts));
     let dropped =
         handed(discovery::DISCOVERY).and_then(|said| discovery::discovery(said.as_deref()));
-    let settled = hosts.and_then(|hosts| {
+    let settled = addresses.and_then(|addresses| {
         let reported = reported?;
         Ok((
-            hosts,
+            addresses,
             networks?,
             names?,
             passes::held(reported, through?)?,
             discovery::held(reported, dropped?)?,
+            core()?,
         ))
     });
-    let (hosts, networks, names, through, dropped) = match settled {
+    let (addresses, networks, names, through, dropped, core) = match settled {
         Ok(settled) => settled,
         Err(why) => return refused(&why),
     };
@@ -208,7 +321,7 @@ fn held_inside() -> ExitCode {
     if let Err(why) = applying::applied(
         &applying::NFT,
         rules::TABLE,
-        &rules::within(rules::TABLE, &networks, &hosts, reporting),
+        &rules::within(rules::TABLE, &networks, &addresses, reporting, core.held()),
         held,
     ) {
         eprintln!("fence: {why}");
@@ -222,6 +335,7 @@ fn held_inside() -> ExitCode {
         });
     }
     eprintln!("{said}");
+    opened(&core);
     let beneath = through
         .as_ref()
         .map(|through| through.beneath.clone())
@@ -236,6 +350,32 @@ fn held_inside() -> ExitCode {
     let Err(why) = resolving::answering(resolving::ANSWERING, askable, &report);
     eprintln!("fence: cannot answer on {}: {why}", resolving::ANSWERING);
     ExitCode::FAILURE
+}
+
+/// What the namespace's hosts file holds.
+///
+/// # Errors
+///
+/// Why it cannot be read.
+fn hosts() -> Result<String, String> {
+    std::fs::read_to_string(passes::HOSTS)
+        .map_err(|why| format!("{} cannot be read: {why}", passes::HOSTS))
+}
+
+/// What the fence opens to the core, as it is handed.
+///
+/// # Errors
+///
+/// Where what it is handed cannot be read.
+fn core() -> Result<opening::Opening, String> {
+    opening::opening(handed(opening::CORE)?.as_deref(), &hosts)
+}
+
+/// Say what of the core is let through, where any was asked for.
+fn opened(core: &opening::Opening) {
+    if let Some(said) = core.said() {
+        eprintln!("fence: {said}");
+    }
 }
 
 /// What the setting `name` holds, where it is set.
@@ -258,14 +398,15 @@ fn refused(why: &str) -> ExitCode {
     ExitCode::from(2)
 }
 
-/// Put `ruleset` in place as `held` holds it, say `said` once it is, and hold the
-/// namespace.
-fn holding(ruleset: &str, held: applying::Held, said: &str) -> ExitCode {
+/// Put `ruleset` in place as `held` holds it, say `said` once it is and what of `core` it
+/// lets through, and hold the namespace.
+fn holding(ruleset: &str, held: applying::Held, said: &str, core: &opening::Opening) -> ExitCode {
     if let Err(why) = applying::applied(&applying::NFT, rules::TABLE, ruleset, held) {
         eprintln!("fence: {why}");
         return ExitCode::FAILURE;
     }
     eprintln!("fence: {said}");
+    opened(core);
     loop {
         std::thread::park();
     }

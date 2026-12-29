@@ -50,6 +50,37 @@ link-local or solicited-node address with a hop limit of 255, which finds an add
 the namespace's own link, opens no connection and never leaves that link. Where it is
 handed no network, or an entry that is not a subnet holding its gateway, it exits.
 
+Either way, the fence may be handed the one address and port the core listens on for the
+stack's own services, while the operator allows the service behind it to reach the core. A
+new TCP connection to exactly that address and port then passes ahead of every refusal, and
+nothing else to that address does. The fence opens it only where its namespace's `/etc/hosts`
+gives `host.docker.internal` that one IPv4 address, and only where the address is in
+`10.0.0.0/8`, `100.64.0.0/10`, `172.16.0.0/12`, `192.168.0.0/16`, or `0.0.0.0/8` but its first.
+Otherwise it stays closed, holds every other rule, and says why on standard error.
+
+Run as `fence wait <port> <resolver> <program> <argument>…`, it guards nothing and starts a program late.
+lemonfiber writes it ahead of the start of a service that runs inside another's network, such as
+a torrent client behind a VPN, because after a restart of its own the engine starts the two at
+once. It waits until the guard answers on that port, or on none where `-` is given, and until the
+kernel itself refuses one byte sent out of each Ethernet interface of the network, over IPv4 and
+IPv6, to a documentation address. Only rules in that network make the kernel refuse it, and only
+the guard may set any, so a service cannot pretend to it. The byte is given one hop and ends on
+this machine where nothing refuses it. Then it becomes the program, with the same process id,
+user, environment and capabilities. Where the network is not held within 60 seconds it starts
+nothing, says why on standard error and exits with 1. An interface with an IPv6 address the
+kernel is still trying out counts as one that has it, so it has to be refused as well. Told to
+stop while it waits, it ends at once. After five seconds it says on standard error
+that the program is not started yet and why, and that it started once it did.
+
+A guard may end on rules it reads from a file, the last of them refusing the engine's own
+resolver at `127.0.0.11`, which asks from the machine itself. Where `<resolver>` is
+`no-resolver`, that refusal is waited for as well; `-` says the guard has no such rule. Run as
+`fence resolver`, it says the same of the network it is in: `refused`, or `open` and why.
+
+lemonfiber hands it to those services in a volume the engine fills from `/lemonfiber` in this
+image. Run as `fence program` with that volume mounted there, it prints `held` where the volume
+holds this very program, whole and runnable by everybody, and why not where it does not.
+
 Asked to report its refusals, a fence held inside the stack also holds a let-through: each
 name it is handed with a port, looked up once at start in the namespace's own `/etc/hosts`.
 A new TCP connection to each address that file gives the name passes on that port alone,
@@ -115,11 +146,14 @@ run inside.
 | Settings, inside the stack | `LEMONFIBER_FENCE_NETWORKS`, read by `fence stack`: each of the namespace's own networks as the engine gave it, its subnet and gateway joined by `=`, such as `172.20.0.0/16=172.20.0.1`, separated by commas or spaces. Required: the fence refuses to start without at least one, or with a gateway outside its subnet |
 | Reporting, inside the stack | `LEMONFIBER_FENCE_REPORTED`, read by `fence stack`: set to `refusals`, the fence holds the let-through and writes a line for each refusal. Optional: unset, it reports nothing; any other value refuses to start |
 | Let-through, inside the stack | `LEMONFIBER_FENCE_PASSES`, read by `fence stack` while it reports its refusals: entries `<name>:<port>` or `<name>:<port>:<carried-to>`, separated by commas or spaces, each name, or `*.<suffix>` with a suffix of at least two labels, looked up in `/etc/hosts`. Optional: unset or empty lets nothing through. It refuses to start where it is set without reporting, an entry does not read so, a name is not in the file or is given an address it cannot reach, or one name and port is carried two ways |
+| The core | `LEMONFIBER_FENCE_CORE`: the IPv4 address and port of the core's listener, joined by `:`, such as `172.17.0.1:41234`. Optional: unset opens nothing. Where the namespace's `/etc/hosts` does not give `host.docker.internal` that one address, or no network gives itself such an address, the fence starts closed to it; where it is not one address and one port, the fence refuses to start |
 | Names, inside the stack | `LEMONFIBER_FENCE_NAMES`, read by `fence stack`: the names of the stack's services a question may ask for, separated by commas or spaces. Required: the fence refuses to start without it |
 | Privilege | `NET_ADMIN` alone, which lemonfiber grants the fence and never the service behind it |
 | Discovery dropped, inside the stack | `LEMONFIBER_FENCE_DISCOVERY`, read by `fence stack` while it reports its refusals: entries `udp:<address>:<port>` or `igmp:<address>`, separated by commas or spaces. Optional: unset or empty drops nothing. It refuses to start where it is set without reporting, an entry does not read so, or an address is outside `224.0.0.0/24` and `239.255.255.250`, or for `udp` also `255.255.255.255` |
 | Whether the engine's containers can hold the rules | `fence nftables`, run once by lemonfiber before it starts a fenced service, in a container of its own with no network, every capability dropped but `NET_ADMIN` and a read-only root filesystem, puts the fence's ruleset in place under a table of its own, `lemonfiber_fence_probe`, reads it back and takes it away again. It prints `held` and exits zero where all of that succeeded, and prints why not and exits non-zero where it did not, so lemonfiber refuses to start the service naming why. `fence nftables reported` does the same with the ruleset holding a service inside the stack and reporting its refusals, a let-through passing one port and carrying another and discovery of each kind dropped among it, after binding a listener for its refusals, and answers the same way: `held` and zero, or why not and exit 1 where the engine's containers cannot hold those rules; an argument it does not know exits 2 |
 | The host's addresses | `fence addresses`, run once by lemonfiber on the engine's host network with every capability dropped and a read-only root filesystem, prints each address the host holds as its own, one to a line. It reads them twice: every IPv4 address any routing table in `/proc/net/fib_trie` marks local and every IPv6 address `/proc/net/if_inet6` lists, and every address `ip -o addr` lists. It answers only where the two agree. It exits non-zero where they differ, where either holds a line it does not read, where a table marks local a whole range the fence would not refuse anyway, or where it finds no address. The one range it passes over is a local route covering every address in a numbered table: that is policy routing handing marked traffic to a transparent proxy, not an address the host holds |
+| Where a container reaches the host | `fence gateway`, run once by lemonfiber in a container of its own with no network, every capability dropped, a read-only root filesystem and `host.docker.internal` as the engine's host gateway, prints the one IPv4 address its `/etc/hosts` gives that name, and on a second line why a fence would stay closed to it, where it would. Where the file gives none or more than one, it prints why and exits non-zero |
+| Whether a service reaches the core | `fence reach <port>`, run once by lemonfiber in a throwaway container joined to the service's network namespace, with every capability dropped and a read-only root filesystem, opens one connection to the address `/etc/hosts` gives `host.docker.internal` on that port, sends nothing and closes it. It prints `reached` and exits zero, or `unreached` and why and exits 1; anything but one port exits 2 |
 | The host's render group | `fence render-group`, run once by lemonfiber with the engine's host's `/dev/dri` mounted read-only, every capability dropped and a read-only root filesystem, prints the id of the group owning the render devices under `/dev/dri`, or nothing where there is no `/dev/dri` or no render device in it. It exits non-zero where `/dev/dri` cannot be read or its render devices are owned by more than one group |
 | A service that publishes no port | `fence ask <method> <port> <path>`, run once by lemonfiber in a throwaway container joined to the network namespace of a service that publishes no port on the host, with every capability dropped and a read-only root filesystem, asks `127.0.0.1` at that port on that path, follows no redirect, reads at most 64 KiB of the answer and prints its status, its `content-type` and its body, one after the other. It exits non-zero, naming why, where the request is not one it can send or nothing answers |
 | Health check | `fence health`, which asks the kernel whether the table, its chains and every set and rule of one of its rulesets are still in force whole |

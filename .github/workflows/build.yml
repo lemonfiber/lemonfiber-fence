@@ -141,6 +141,136 @@ jobs:
                 failed=1
               fi
               exit "$failed"'
+      - name: A program waits for the rules and then starts as itself, whatever its user
+        run: |
+          set -euo pipefail
+          for user in 0:0 1000:1000; do
+            said=$(docker run --rm --network container:fence-check --cap-drop ALL --read-only \
+              --user "$user" --security-opt no-new-privileges --entrypoint /usr/local/bin/fence \
+              fence:check wait - - /bin/sh -c 'echo "$(id -u):$(id -g) $$ $1"' sh "two words")
+            if [ "$said" != "$user 1 two words" ]; then
+              echo "::error::behind the rules the program said '${said}', not '${user} 1 two words'"
+              exit 1
+            fi
+          done
+          code=0
+          docker run --rm --network container:fence-check --cap-drop ALL \
+            --entrypoint /usr/local/bin/fence fence:check wait - - /bin/sh -c 'exit 7' || code=$?
+          if [ "$code" -ne 7 ]; then
+            echo "::error::the program's own exit was ${code}, not 7"
+            exit 1
+          fi
+      - name: The engine's stop ends it at once while it waits, and reaches the program after
+        run: |
+          set -euo pipefail
+          stopped() {
+            local name=$1 began; began=$(date +%s)
+            docker stop -t 20 "$name" >/dev/null
+            echo "${name} ended after $(( $(date +%s) - began )) s with $(docker inspect -f '{{.State.ExitCode}}' "$name")"
+            [ $(( $(date +%s) - began )) -lt 8 ]
+          }
+          docker run -d --name fence-waiting --network fence-check --cap-drop ALL \
+            --entrypoint /usr/local/bin/fence fence:check wait - - /bin/echo started >/dev/null
+          sleep 2
+          stopped fence-waiting || { echo "::error::a waiting program had to be killed"; exit 1; }
+          [ -z "$(docker logs fence-waiting)" ] || { echo "::error::it was started"; exit 1; }
+          docker run -d --name fence-running --network container:fence-check --cap-drop ALL \
+            --entrypoint /usr/local/bin/fence fence:check wait - - \
+            /bin/sh -c 'trap "exit 9" TERM; while true; do sleep 1; done' >/dev/null
+          sleep 3
+          stopped fence-running || { echo "::error::the program had to be killed"; exit 1; }
+          [ "$(docker inspect -f '{{.State.ExitCode}}' fence-running)" = 9 ] || {
+            echo "::error::the program did not hear the engine's stop"; exit 1; }
+          docker rm -fv fence-waiting fence-running >/dev/null
+      # A guard of its own closes IPv4 first and IPv6 six seconds later. The second has only
+      # addresses the kernel is still trying out by then: each is taken away for a newer one
+      # before its trial is over.
+      - name: With an IPv6 address both have to be refused, one still being tried out included
+        run: |
+          set -euo pipefail
+          docker network create --ipv6 --subnet fd00:7::/64 --subnet 172.30.8.0/24 fence-six >/dev/null
+          docker network create --ipv6 --internal --subnet fd00:9::/64 --subnet 172.30.9.0/24 fence-in >/dev/null
+          guard() {
+            local name=$1 network=$2 script=$3
+            docker run -d --name "$name" --network "$network" --cap-drop ALL --cap-add NET_ADMIN \
+              --sysctl net.ipv6.conf.default.accept_dad=1 --entrypoint /bin/sh fence:check -c "$script" >/dev/null
+          }
+          drop='nft add table inet g; nft "add chain inet g o { type filter hook output priority 0; policy accept; }"'
+          waiting() {
+            local guard=$1
+            docker run --rm --network "container:${guard}" --cap-drop ALL \
+              --entrypoint /usr/local/bin/fence fence:check wait - - /bin/date +%s
+          }
+          guard six-late fence-six "$drop; nft add rule inet g o meta nfproto ipv4 oif != lo drop; sleep 6; \
+            date +%s > /closed; nft add rule inet g o meta nfproto ipv6 oif != lo drop; sleep 600"
+          started=$(waiting six-late); closed=$(docker exec six-late cat /closed)
+          echo "IPv6 closed at ${closed}, the program started at ${started}"
+          [ "$started" -ge "$closed" ] || { echo "::error::it started while IPv6 was open"; exit 1; }
+          guard six-trying fence-six "ip -6 addr flush dev eth0 scope global; \
+            ip -6 addr add fd00:7::1000/64 dev eth0; \
+            ip -6 route replace default via fd00:7::1 dev eth0; \
+            $drop; nft add rule inet g o meta nfproto ipv4 oif != lo drop; \
+            n=1000; while [ \$n -lt 1030 ]; do \
+              ip -6 addr add fd00:7::\$((n + 1))/64 dev eth0; ip -6 addr del fd00:7::\$n/64 dev eth0; \
+              n=\$((n + 1)); sleep 0.2; done; \
+            ip -6 addr show dev eth0; ip -6 route show; \
+            date +%s > /closed; nft add rule inet g o meta nfproto ipv6 oif != lo drop; sleep 600"
+          started=$(waiting six-trying); closed=$(docker exec six-trying cat /closed)
+          docker logs six-trying
+          echo "IPv6 closed at ${closed}, the program started at ${started}"
+          [ "$started" -ge "$closed" ] || { echo "::error::it started on an address being tried out"; exit 1; }
+          guard six-inside fence-in "$drop; nft add rule inet g o oif != lo drop; sleep 600"
+          waiting six-inside || { echo "::error::a network with no way out held it back"; exit 1; }
+          docker rm -fv six-late six-trying six-inside >/dev/null
+          docker network rm fence-six fence-in >/dev/null
+      # A guard that closes its interface first and refuses the engine's own resolver five
+      # seconds later, as one does that reads its last rules from a file.
+      - name: A guard's last rule is waited for where it is said to have one
+        run: |
+          set -euo pipefail
+          docker run -d --name last-late --network fence-check --cap-drop ALL --cap-add NET_ADMIN \
+            --entrypoint /bin/sh fence:check -c '
+              nft add table inet g
+              nft "add chain inet g o { type filter hook output priority 0; policy accept; }"
+              nft add rule inet g o oifname != lo drop
+              sleep 5; date +%s > /closed
+              nft add rule inet g o ip daddr 127.0.0.11 drop; sleep 600' >/dev/null
+          inside() { docker run --rm --network container:last-late --cap-drop ALL \
+            --entrypoint /usr/local/bin/fence fence:check "$@"; }
+          if said=$(inside resolver); then echo "::error::an open resolver answered '${said}'"; exit 1; fi
+          early=$(inside wait - - /bin/date +%s)
+          started=$(inside wait - no-resolver /bin/date +%s); closed=$(docker exec last-late cat /closed)
+          echo "without the word ${early}, with it ${started}, closed at ${closed}"
+          [ "$early" -lt "$closed" ] || { echo "::error::the guard was not late, so nothing is shown"; exit 1; }
+          [ "$started" -ge "$closed" ] || { echo "::error::it started before the last rule"; exit 1; }
+          said=$(inside resolver); [ "$said" = refused ] || { echo "::error::it answered '${said}'"; exit 1; }
+          docker rm -fv last-late >/dev/null
+      - name: A volume filled from the image holds the program, and half of it is told apart
+        run: |
+          set -euo pipefail
+          held() { docker run --rm --network none --read-only --cap-drop ALL \
+            -v fence-program:/lemonfiber:ro fence:check program; }
+          said=$(held)
+          [ "$said" = held ] || { echo "::error::a fresh volume answered '${said}'"; exit 1; }
+          said=$(docker run --rm --network container:fence-check --cap-drop ALL --user 1000:1000 \
+            -v fence-program:/lemonfiber:ro --entrypoint /lemonfiber/fence \
+            alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e \
+            wait - - /bin/echo started)
+          [ "$said" = started ] || { echo "::error::another image's program said '${said}'"; exit 1; }
+          docker run --rm --network none -v fence-program:/lemonfiber --entrypoint /bin/sh fence:check \
+            -c 'head -c 1000 /usr/local/bin/fence > /lemonfiber/fence'
+          if said=$(held); then echo "::error::half a program answered '${said}'"; exit 1; fi
+          docker volume rm fence-program >/dev/null
+      - name: A program is never started in a network nothing holds
+        run: |
+          set -euo pipefail
+          code=0
+          said=$(docker run --rm --network fence-check --cap-drop ALL \
+            --entrypoint /usr/local/bin/fence fence:check wait - - /bin/echo started 2>&1) || code=$?
+          if [ "$code" -ne 1 ] || [[ "$said" != *"fence: not started yet: "*"fence: not started: "* ]] || [[ "$said" == *$'\nstarted'* ]]; then
+            echo "::error::in an open network the program's start exited ${code} and said '${said}'"
+            exit 1
+          fi
       - name: Asks a service in the namespace it joins on loopback, holding no capability
         run: |
           set -euo pipefail
@@ -341,6 +471,25 @@ jobs:
             echo "::error::a connection let through was reported refused"
             exit 1
           fi
+          if grep "^fence: refused" <<<"$logged" \
+            | grep -vE '^fence: refused (question [a-z0-9._?-]+|connection [0-9a-f.:]+ ([0-9]+|-))$'; then
+            echo "::error::a line beginning 'fence: refused' is not a refusal"
+            exit 1
+          fi
+          before=$(docker exec fence-report nft list ruleset)
+          code=0
+          docker run --rm --network container:fence-report --read-only --cap-drop ALL --cap-add NET_ADMIN \
+            -e LEMONFIBER_FENCE_HOST_ADDRESSES=203.0.113.9 \
+            -e LEMONFIBER_FENCE_NETWORKS=172.30.8.0/24=172.30.8.1 -e LEMONFIBER_FENCE_NAMES=peer \
+            -e LEMONFIBER_FENCE_REPORTED=refusals fence:check stack || code=$?
+          if [ "$code" -ne 1 ]; then
+            echo "::error::a fence whose refusal log another holds exited ${code} rather than 1"
+            exit 1
+          fi
+          if [ "$(docker exec fence-report nft list ruleset)" != "$before" ]; then
+            echo "::error::a fence that could not listen for its refusals put its rules in place"
+            exit 1
+          fi
           docker rm -fv fence-report >/dev/null
           docker network rm fence-report >/dev/null
       - name: Refuses a let-through it cannot hold exactly
@@ -448,6 +597,124 @@ jobs:
           fi
           docker rm -fv fence-discovery >/dev/null
           docker network rm fence-discovery >/dev/null
+      - name: Lets the core through on one address and port, and on nothing beside them
+        run: |
+          set -euo pipefail
+          python3 -m http.server 18090 --bind 0.0.0.0 >/dev/null 2>&1 &
+          python3 -m http.server 18091 --bind 0.0.0.0 >/dev/null 2>&1 &
+          gateway=$(docker run --rm --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges --add-host host.docker.internal:host-gateway fence:check gateway)
+          echo "the engine's host is at ${gateway}"
+          lan=$(ip -4 route get 1.1.1.1 | awk '{for (i = 1; i < NF; i++) if ($i == "src") print $(i + 1)}')
+          router=$(ip -4 route show default | awk '{print $3; exit}')
+          listening() {
+            local address=$1
+            local port=$2
+            for _ in $(seq 1 10); do
+              if docker run --rm --network host --cap-drop ALL --entrypoint /usr/bin/nc fence:check \
+                -z -w 2 "$address" "$port"; then
+                return 0
+              fi
+              sleep 1
+            done
+            echo "::error::nothing listens at ${address} on port ${port}, so refusing it proves nothing"
+            return 1
+          }
+          for address in "$gateway" "$lan"; do
+            listening "$address" 18090
+            listening "$address" 18091
+          done
+          docker network create --subnet 172.30.11.0/24 --gateway 172.30.11.1 fence-core >/dev/null
+          held() {
+            local name=$1
+            shift
+            docker run -d --name "$name" --network fence-core --read-only \
+              --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges \
+              -e "LEMONFIBER_FENCE_HOST_ADDRESSES=${gateway},${lan},172.30.11.1" \
+              -e LEMONFIBER_FENCE_NETWORKS=172.30.11.0/24=172.30.11.1 -e LEMONFIBER_FENCE_NAMES=peer \
+              "$@" >/dev/null
+            for _ in $(seq 1 20); do
+              if docker exec "$name" /usr/local/bin/fence health; then
+                docker logs "$name"
+                return 0
+              fi
+              sleep 1
+            done
+            docker logs "$name"
+            echo "::error::the fence ${name} did not report its rules in force"
+            return 1
+          }
+          reached() {
+            local fence=$1
+            local address=$2
+            local port=$3
+            docker run --rm --network "container:${fence}" --cap-drop ALL --entrypoint /usr/bin/nc \
+              fence:check -z -w 2 "$address" "$port"
+          }
+          for kind in fenced stack; do
+            run=(fence:check)
+            if [ "$kind" = stack ]; then
+              run+=(stack)
+            fi
+            held "fence-core-open-${kind}" --add-host host.docker.internal:host-gateway \
+              -e "LEMONFIBER_FENCE_CORE=${gateway}:18090" "${run[@]}"
+            if ! reached "fence-core-open-${kind}" host.docker.internal 18090; then
+              echo "::error::the core was not reached through the fence '${kind}'"
+              exit 1
+            fi
+            said=$(docker run --rm --network "container:fence-core-open-${kind}" --read-only --cap-drop ALL \
+              --security-opt no-new-privileges fence:check reach 18090)
+            if [ "$said" != reached ]; then
+              echo "::error::fence reach answered '${said}' through the fence '${kind}'"
+              exit 1
+            fi
+            code=0
+            said=$(docker run --rm --network "container:fence-core-open-${kind}" --read-only --cap-drop ALL \
+              --security-opt no-new-privileges fence:check reach 18091) || code=$?
+            if [ "$code" -ne 1 ] || [ "${said%% *}" != unreached ]; then
+              echo "::error::fence reach exited ${code} and answered '${said}' for a port the fence '${kind}' refuses"
+              exit 1
+            fi
+            while read -r address port; do
+              if reached "fence-core-open-${kind}" "$address" "$port"; then
+                echo "::error::${address} was reached on port ${port} beside the core through the fence '${kind}'"
+                exit 1
+              fi
+            done <<BESIDE
+          ${gateway} 18091
+          ${lan} 18090
+          ${lan} 18091
+          172.30.11.1 18090
+          ${router} 18090
+          ${router} 53
+          10.0.0.1 18090
+          BESIDE
+            held "fence-core-shut-${kind}" --add-host host.docker.internal:host-gateway "${run[@]}"
+            held "fence-core-other-${kind}" --add-host "host.docker.internal:${lan}" \
+              -e "LEMONFIBER_FENCE_CORE=${gateway}:18090" "${run[@]}"
+            held "fence-core-public-${kind}" --add-host host.docker.internal:203.0.113.9 \
+              -e LEMONFIBER_FENCE_CORE=203.0.113.9:18090 "${run[@]}"
+            for name in "fence-core-shut-${kind}" "fence-core-other-${kind}" "fence-core-public-${kind}"; do
+              if reached "$name" "$gateway" 18090; then
+                echo "::error::the core was reached through ${name}, which is not open to it"
+                exit 1
+              fi
+            done
+          done
+          if reached fence-core-open-stack 1.1.1.1 443; then
+            echo "::error::the internet was reached from inside the stack beside the core"
+            exit 1
+          fi
+          code=0
+          docker run --rm --network none --cap-drop ALL --cap-add NET_ADMIN \
+            -e LEMONFIBER_FENCE_HOST_ADDRESSES=203.0.113.9 \
+            -e "LEMONFIBER_FENCE_CORE=${gateway}:18090-18091" fence:check || code=$?
+          if [ "$code" -ne 2 ]; then
+            echo "::error::handed a range of ports, the fence exited ${code} rather than refusing to start"
+            exit 1
+          fi
+          docker ps -aq --filter name=fence-core- | xargs docker rm -fv >/dev/null
+          docker network rm fence-core >/dev/null
       - name: Answers the host's own addresses on the host's network, holding no capability
         run: |
           set -euo pipefail
