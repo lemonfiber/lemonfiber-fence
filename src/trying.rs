@@ -281,13 +281,12 @@ fn fetched(program: &str, address: &str, within: Duration) -> Result<String, Str
         .spawn()
         .map_err(|why| format!("{program} cannot be started: {why}"))?;
     let (tell, told) = channel();
-    if let Some(answer) = child.stdout.take() {
-        std::thread::spawn(move || {
-            let mut body = Vec::new();
-            let _ = answer.take(ANSWER_MOST).read_to_end(&mut body);
-            tell.send(body)
-        });
-    }
+    let written = child.stdout.take();
+    std::thread::spawn(move || {
+        let mut body = Vec::new();
+        let _ = written.map(|answer| answer.take(ANSWER_MOST).read_to_end(&mut body));
+        tell.send(body)
+    });
     let body = told.recv_timeout(within).unwrap_or_else(|_| {
         let _ = child.kill();
         Vec::new()
