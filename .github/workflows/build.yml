@@ -928,14 +928,15 @@ jobs:
             "refusing secret 11.0.0.10 answered 200" "open secret 172.17.0.1 silent: *" \
             "guarded secret 11.0.0.10 silent: *"; do
             read -r standing key at wanted <<<"$case"
-            said=$(asked "$standing" "$key" "$at") || true
-            echo "$standing, $key, at $at: '${said}'"
+            said=$(asked "$standing" "$key" "$at" 2> complained) || true
+            held=$(cat "keys/$key"); shown=$(docker inspect presented); complained=$(cat complained)
+            docker rm -fv presented >/dev/null
+            case "$shown$said$complained" in
+              *"$held"*) echo "::error::the secret is shown, asked $standing at $at"; failed=1; continue;;
+            esac
+            echo "$standing, $key, at $at: '${said}'"; echo "$complained"
             # shellcheck disable=SC2053
             [[ "$said" == $wanted ]] || { echo "::error::answered '${said}', not '${wanted}'"; failed=1; }
-            if { docker inspect presented; echo "$said"; } | grep -qF "$(cat "keys/$key")"; then
-              echo "::error::the secret is shown"; failed=1
-            fi
-            docker rm -fv presented >/dev/null
           done
           exit "$failed"
       - name: What answered, where one did not come out as expected
