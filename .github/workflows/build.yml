@@ -873,6 +873,64 @@ jobs:
             done
           done
           exit "$failed"
+      - name: A secret is taken or refused by its host, asked from the network of its service
+        run: |
+          set -euo pipefail
+          sudo ip -n far addr add 11.0.0.10/32 dev lo; sudo ip route add 11.0.0.10/32 via 198.51.100.10
+          cd "$RUNNER_TEMP"
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 \
+            -subj /CN=api.lemonfiber.app -addext subjectAltName=DNS:api.lemonfiber.app \
+            -keyout keys/api.key -out api.crt 2>/dev/null
+          chmod 644 api.crt
+          openssl rand -hex 16 > keys/secret; openssl rand -hex 16 > keys/another
+          cat > api.py <<'P'
+          import json, ssl, sys
+          from http.server import BaseHTTPRequestHandler
+          from socketserver import ThreadingTCPServer
+          held = open(sys.argv[3]).read().strip()
+          class Api(BaseHTTPRequestHandler):
+              def do_POST(self):
+                  sent = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                  self.send_response(200 if sent == {"apikey": held} else 401)
+                  self.send_header("Content-Length", "0")
+                  self.end_headers()
+          server = ThreadingTCPServer(("11.0.0.10", 443), Api)
+          over = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+          over.load_cert_chain(sys.argv[1], sys.argv[2])
+          server.socket = over.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+          server.serve_forever()
+          P
+          sudo ip netns exec far sh -c "exec python3 '$PWD/api.py' '$PWD/api.crt' '$PWD/keys/api.key' \
+            '$PWD/keys/secret' >> '$PWD/who.log' 2>&1" &
+          said=$(curl -sS -m 30 --retry 20 --retry-delay 1 --retry-connrefused --cacert api.crt \
+            --resolve api.lemonfiber.app:443:11.0.0.10 -o /dev/null -w '%{http_code}' \
+            -d '{"apikey":""}' https://api.lemonfiber.app/v4/login)
+          [ "$said" = 401 ] || { echo "::error::this machine is answered '${said}'"; exit 1; }
+          docker network create service >/dev/null
+          asked() {
+            local standing=$1 key=$2 at=$3
+            printf 'URL=https://api.lemonfiber.app/v4/login\0JSON={"apikey":"%s"}\0' "$(cat "keys/$key")" |
+              docker run -i --name presented --network service --read-only --cap-drop ALL \
+                --cap-add NET_ADMIN --log-driver none -e LEMONFIBER_FENCE_HOST_ADDRESSES=192.0.2.1 \
+                --add-host "api.lemonfiber.app:$at" \
+                -v "$PWD/api.crt:/etc/ssl/certs/ca-certificates.crt:ro" \
+                --entrypoint /usr/local/bin/fence fence:check present "$standing"
+          }
+          failed=0
+          for case in "open secret 11.0.0.10 answered 200" "open another 11.0.0.10 answered 401" \
+            "refusing secret 11.0.0.10 answered 200" "open secret 172.17.0.1 silent: *" \
+            "guarded secret 11.0.0.10 silent: *"; do
+            read -r standing key at wanted <<<"$case"
+            said=$(asked "$standing" "$key" "$at") || true
+            echo "$standing, $key, at $at: '${said}'"
+            # shellcheck disable=SC2053
+            [[ "$said" == $wanted ]] || { echo "::error::answered '${said}', not '${wanted}'"; failed=1; }
+            if { docker inspect presented; echo "$said"; } | grep -qF "$(cat "keys/$key")"; then
+              echo "::error::the secret is shown"; failed=1
+            fi
+            docker rm -fv presented >/dev/null
+          done
+          exit "$failed"
       - name: What answered, where one did not come out as expected
         if: failure()
         run: sudo cat "$RUNNER_TEMP/who.log"

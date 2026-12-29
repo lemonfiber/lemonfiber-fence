@@ -153,6 +153,19 @@ either: lemonfiber gives `NET_ADMIN` to the fence alone and `NET_RAW` to none of
 refuses a stack-only service whose shape would grant either or that another service could
 run inside.
 
+Run as `fence present <standing>`, it asks one host outside whether it takes a secret, in a
+throwaway container on the network of the service the secret is for. The request is read from
+standard input as `NAME=value` parts, each ended by a zero byte: `URL`, https at a public name
+with no query; `HEADER`, as `Name: value`, for each header; `JSON`, which makes it a `POST`; and
+`THROUGH`, the egress that carries its service, where it has one. The standing says what the
+network is held to: `open` where something else already holds it or nothing has to, `guarded`
+where every way out but a guard's tunnel has to be refused first, and `refusing` where it puts
+the rules refusing every private address in place itself. It connects only to a host at public
+addresses alone, holds the host to the authorities in
+`/etc/ssl/certs/ca-certificates.crt`, follows no redirect, ends within 20 seconds, and prints
+`answered` and the status, or `silent` and why. Nothing else of the answer, and nothing of the
+request, is printed.
+
 ## How the stack runs it
 
 | | |
