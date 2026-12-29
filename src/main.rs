@@ -28,6 +28,10 @@
 //! resolver, and `open` and why where they do not. Run as `fence
 //! wait <port> <resolver> <program> <argument>…`, it waits until the network it was started in refuses
 //! everything its guard does not carry, and becomes the program. Run as `fence
+//! try <seconds> <refusal> <address>… -- <program> <argument>…`, it reads settings from
+//! standard input, becomes that program, a guard, with them, and leaves itself beside it as
+//! `fence tried`, which prints `taken` and the address the guard's tunnel comes out at,
+//! `refused`, or `silent` and why, and ends the guard. Run as `fence
 //! render-group`, it prints the id of the group owning the host's
 //! render devices, or nothing where there are none, and installs nothing. Run as `fence
 //! ask <method> <port> <path>`, it asks the service on `127.0.0.1` at that port, prints
@@ -45,8 +49,10 @@ mod refusals;
 mod render_group;
 mod resolving;
 mod rules;
+mod trying;
 mod waiting;
 
+use std::io::Read as _;
 use std::os::unix::process::CommandExt as _;
 use std::process::ExitCode;
 
@@ -105,7 +111,9 @@ fn main() -> ExitCode {
                 .and_then(|here| waiting::whole(&here, std::path::Path::new(waiting::PROGRAM))),
         ),
         Some("resolver") => resolver(),
-        Some("wait") => wait(&std::env::args().skip(2).collect::<Vec<_>>()),
+        Some("wait") => wait(&given()),
+        Some("try") => trying(&given()),
+        Some("tried") => tried(&given()),
         Some("render-group") => match render_group::asked(&render_group::listed) {
             Ok(group) => {
                 if let Some(group) = group {
@@ -140,15 +148,18 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Some(other) => {
-            eprintln!(
-                "fence: {other:?} is not a command; run it with none, with `stack`, with \
-                 `health`, with `nftables`, with `addresses`, with `gateway`, with \
-                 `reach`, with `program`, with `resolver`, with `wait`, with `render-group` or with `ask`"
-            );
-            ExitCode::from(2)
-        }
+        Some(other) => unknown(other),
     }
+}
+
+/// Say that `other` is no command, and which are.
+fn unknown(other: &str) -> ExitCode {
+    eprintln!(
+        "fence: {other:?} is not a command; run it with none, with `stack`, with `health`, with \
+         `nftables`, with `addresses`, with `gateway`, with `reach`, with `program`, with \
+         `resolver`, with `wait`, with `try`, with `tried`, with `render-group` or with `ask`"
+    );
+    ExitCode::from(2)
 }
 
 /// The ruleset `fence nftables` probes where it is named, beside the one refusing every
@@ -235,6 +246,87 @@ fn wait(given: &[String]) -> ExitCode {
     eprintln!("fence: {} cannot be started: {why}", held.program);
     ExitCode::FAILURE
 }
+
+/// What follows the command.
+fn given() -> Vec<String> {
+    std::env::args().skip(2).collect()
+}
+
+/// Become the guard `given` names with the settings handed over on standard input, what it
+/// writes going to this program, left beside it to say what the try came to.
+fn trying(given: &[String]) -> ExitCode {
+    let tried = match trying::named(given) {
+        Ok(tried) => tried,
+        Err(why) => return refused(&why),
+    };
+    let mut handed = Vec::new();
+    let settings = std::io::stdin()
+        .take(trying::LOGIN_MOST)
+        .read_to_end(&mut handed)
+        .map_err(|why| format!("what was handed over cannot be read: {why}"))
+        .and_then(|_| trying::settings(&handed));
+    let settings = match settings {
+        Ok(settings) => settings,
+        Err(why) => return refused(&why),
+    };
+    let beside = std::io::pipe().and_then(|(read, write)| {
+        std::process::Command::new(std::env::current_exe()?)
+            .arg("tried")
+            .args(tried.watched.arguments())
+            .env_clear()
+            .stdin(read)
+            .spawn()?;
+        Ok((write.try_clone()?, write))
+    });
+    let (said, complained) = match beside {
+        Ok(written) => written,
+        Err(why) => {
+            eprintln!("fence: nothing can be tried: {why}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let why = std::process::Command::new(&tried.program)
+        .args(&tried.arguments)
+        .envs(settings)
+        .stdin(std::process::Stdio::null())
+        .stdout(said)
+        .stderr(complained)
+        .exec();
+    eprintln!("fence: {} cannot be started: {why}", tried.program);
+    ExitCode::FAILURE
+}
+
+/// Print what the try beside the guard this was started for came to, and end the guard.
+fn tried(given: &[String]) -> ExitCode {
+    let watched = match trying::watched(given) {
+        Ok(watched) => watched,
+        Err(why) => return refused(&why),
+    };
+    let heard = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let telling = std::sync::Arc::clone(&heard);
+    let refusal = watched.refusal.clone();
+    std::thread::spawn(move || {
+        trying::read(&mut std::io::stdin().lock(), refusal.as_deref(), &|| {
+            telling.store(true, std::sync::atomic::Ordering::Release);
+        });
+    });
+    let listed = std::path::Path::new(waiting::INTERFACES);
+    let came_to = trying::came_to(
+        (watched.within, trying::BETWEEN),
+        &|| waiting::held(listed),
+        &|| trying::asked(trying::FETCHES, &watched.addresses),
+        &|| heard.load(std::sync::atomic::Ordering::Acquire),
+    );
+    println!("{}", came_to.said());
+    if let Err(why) = nix::sys::signal::kill(GUARD, nix::sys::signal::Signal::SIGTERM) {
+        eprintln!("fence: the guard could not be told to end: {why}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+/// The guard a try is beside: the first process of its container.
+const GUARD: nix::unistd::Pid = nix::unistd::Pid::from_raw(1);
 
 /// Say whether the rules of this network refuse the engine's own resolver.
 fn resolver() -> ExitCode {
