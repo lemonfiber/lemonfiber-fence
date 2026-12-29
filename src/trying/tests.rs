@@ -31,7 +31,7 @@ fn a_try_names_what_is_watched_for_and_the_guard() {
         "run",
     ]);
     let whole = Watched {
-        within: Duration::from_secs(60),
+        within: Duration::from_mins(1),
         refusal: Some("AUTH_FAILED".to_owned()),
         addresses: words(&["https://one.example", "http://two.example"]),
     };
@@ -147,7 +147,7 @@ fn an_answer_counts_only_where_every_way_out_is_refused_after_it_too() {
 /// A refusal ends it at once, and silence ends it after its time with the last reason.
 #[test]
 fn a_refusal_ends_it_and_silence_says_the_last_reason() {
-    let hour = (Duration::from_secs(3600), Duration::from_millis(1));
+    let hour = (Duration::from_hours(1), Duration::from_millis(1));
     let silent = || Err("nothing answered".to_owned());
     assert_eq!(
         came_to(hour, &|| Ok(()), &silent, &|| true),

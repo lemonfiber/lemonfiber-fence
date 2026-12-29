@@ -1,10 +1,11 @@
 use std::cell::Cell;
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use nix::errno::Errno;
 use nix::sys::signal::{raise, SigSet, Signal};
+use socket2::{Domain, Socket, Type};
 
 use super::{
     addressed, became, because, ethernet, handed_back, judged, kept, listening, look, named,
@@ -190,7 +191,8 @@ fn every_ethernet_interface_is_asked_and_no_tunnel() -> std::io::Result<()> {
 }
 
 /// The guard's port is asked before anything is sent, and an answering guard does not stand
-/// in for a network that is held.
+/// in for a network that is held. The silent port is one held without listening on it, which
+/// nothing else on the machine can come to answer on meanwhile.
 #[test]
 fn a_guard_that_answers_is_not_yet_a_network_that_is_held() -> std::io::Result<()> {
     let listed = Listed::of("none", &[("lo", "772\n", "1\n")])?;
@@ -201,9 +203,19 @@ fn a_guard_that_answers_is_not_yet_a_network_that_is_held() -> std::io::Result<(
         look(&held, listed.at()),
         Err("the network has no interface whose way out is refused".to_owned())
     );
-    drop(listener);
-    assert!(look(&held, listed.at())
-        .is_err_and(|why| why.starts_with(&format!("nothing answers on port {port} yet: "))));
+    let taken = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+    taken.bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into())?;
+    let port = taken
+        .local_addr()?
+        .as_socket()
+        .map_or(0, |address| address.port());
+    let held = named(&given(&[&port.to_string(), "-", "/init"])).map_err(std::io::Error::other)?;
+    let looked = look(&held, listed.at());
+    let silent = format!("nothing answers on port {port} yet: ");
+    assert!(
+        looked.as_ref().is_err_and(|why| why.starts_with(&silent)),
+        "{looked:?}"
+    );
     Ok(())
 }
 
