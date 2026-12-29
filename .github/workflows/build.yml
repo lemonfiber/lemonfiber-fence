@@ -164,9 +164,9 @@ jobs:
         run: |
           set -euo pipefail
           stopped() {
-            local began; began=$(date +%s)
-            docker stop -t 20 "$1" >/dev/null
-            echo "$1 ended after $(( $(date +%s) - began )) s with $(docker inspect -f '{{.State.ExitCode}}' "$1")"
+            local name=$1 began; began=$(date +%s)
+            docker stop -t 20 "$name" >/dev/null
+            echo "${name} ended after $(( $(date +%s) - began )) s with $(docker inspect -f '{{.State.ExitCode}}' "$name")"
             [ $(( $(date +%s) - began )) -lt 8 ]
           }
           docker run -d --name fence-waiting --network fence-check --cap-drop ALL \
@@ -191,12 +191,14 @@ jobs:
           docker network create --ipv6 --subnet fd00:7::/64 --subnet 172.30.8.0/24 fence-six >/dev/null
           docker network create --ipv6 --internal --subnet fd00:9::/64 --subnet 172.30.9.0/24 fence-in >/dev/null
           guard() {
-            docker run -d --name "$1" --network "$2" --cap-drop ALL --cap-add NET_ADMIN \
-              --sysctl net.ipv6.conf.default.accept_dad=1 --entrypoint /bin/sh fence:check -c "$3" >/dev/null
+            local name=$1 network=$2 script=$3
+            docker run -d --name "$name" --network "$network" --cap-drop ALL --cap-add NET_ADMIN \
+              --sysctl net.ipv6.conf.default.accept_dad=1 --entrypoint /bin/sh fence:check -c "$script" >/dev/null
           }
           drop='nft add table inet g; nft "add chain inet g o { type filter hook output priority 0; policy accept; }"'
           waiting() {
-            docker run --rm --network "container:$1" --cap-drop ALL \
+            local guard=$1
+            docker run --rm --network "container:${guard}" --cap-drop ALL \
               --entrypoint /usr/local/bin/fence fence:check wait - - /bin/date +%s
           }
           guard six-late fence-six "$drop; nft add rule inet g o meta nfproto ipv4 oif != lo drop; sleep 6; \
