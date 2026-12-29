@@ -739,3 +739,92 @@ fn inside_the_stack_the_core_is_let_through_on_one_address_and_port() {
     assert!(!before.contains("@barred_v4 reject"), "{open}");
     assert!(after.contains("ip daddr @barred_v4 reject"), "{open}");
 }
+
+/// The rules of the chain `ruleset` holds every connection the namespace opens to.
+fn chained(ruleset: &str) -> Vec<&str> {
+    ruleset
+        .split("\tchain output {\n")
+        .nth(1)
+        .and_then(|chain| chain.split("\t}\n").next())
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .collect()
+}
+
+/// An address of the engine's host outside every network a fence holding its service inside
+/// the stack is handed is refused though the fence is never handed it: nothing passes a new
+/// connection by its address but the subnets, neighbour discovery on the namespace's own
+/// link aside, and the last rule refuses the rest.
+#[test]
+fn inside_the_stack_a_host_address_outside_the_networks_is_refused_without_being_handed() {
+    let networks = two_networks();
+    let handed = addresses(&["172.20.0.1", "fd00:1::1"]);
+    let left_out = addresses(&["192.168.1.20", "8.8.8.8", "fe80::1", "2606:4700:4700::1111"]);
+    let every = [handed.clone(), left_out.clone()].concat();
+
+    let ruleset = within(TABLE, &networks, &handed, None, None);
+    let rules = chained(&ruleset);
+
+    for address in left_out {
+        assert!(
+            networks
+                .iter()
+                .all(|one| super::masked(address, one.prefix) != Some(one.address)),
+            "{address}"
+        );
+    }
+    let passing: Vec<&str> = rules
+        .iter()
+        .copied()
+        .filter(|rule| rule.ends_with(" accept") && rule.contains(" daddr "))
+        .filter(|rule| !rule.contains("127.0.0.11") && !rule.contains("icmpv6"))
+        .collect();
+    assert_eq!(
+        passing,
+        ["ip daddr @inside_v4 accept", "ip6 daddr @inside_v6 accept"]
+    );
+    assert_eq!(rules.last(), Some(&"reject"));
+    assert_eq!(
+        rules,
+        chained(&within(TABLE, &networks, &every, None, None))
+    );
+}
+
+/// An address of the engine's host inside a range the fence of a fenced service refuses is
+/// refused though the fence is never handed it: the range names it, and the rules are the
+/// ones a fence handed it holds.
+#[test]
+fn a_host_address_inside_a_refused_range_is_refused_without_being_handed() {
+    let handed = addresses(&["127.0.0.1", "8.8.8.8", "2606:4700:4700::1111"]);
+    let left_out = addresses(&[
+        "10.80.0.1",
+        "100.64.0.9",
+        "192.168.1.20",
+        "fd00::7",
+        "fe80::1",
+    ]);
+    let every = [handed.clone(), left_out.clone()].concat();
+    let ranges: Vec<(IpAddr, u8)> = lemonfiber_outward::INTERNAL_V4
+        .iter()
+        .map(|(network, prefix)| (IpAddr::from(*network), *prefix))
+        .chain(
+            lemonfiber_outward::INTERNAL_V6
+                .iter()
+                .map(|(network, prefix)| (IpAddr::from(*network), *prefix)),
+        )
+        .collect();
+
+    let held = ruleset(TABLE, &handed, None);
+
+    for address in left_out {
+        assert!(
+            ranges.iter().any(|(network, prefix)| {
+                super::masked(address, *prefix) == Some(*network)
+                    && held.contains(&format!("{network}/{prefix}"))
+            }),
+            "{address}"
+        );
+    }
+    assert_eq!(chained(&held), chained(&ruleset(TABLE, &every, None)));
+}
