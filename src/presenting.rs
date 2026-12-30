@@ -7,6 +7,7 @@
 //! handed, follows no redirect, and prints the status alone. What the host said beside it is
 //! never printed.
 
+use std::fmt::Display;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs as _};
 use std::path::Path;
@@ -178,40 +179,38 @@ pub fn answered(asked: &Asked, roots: &Path) -> Result<u16, String> {
         Some(egress) => tunnelled(asked, egress)?,
         None => straight(host, &outside(host, asked.port)?)?,
     };
-    let name = ServerName::try_from(host.clone()).map_err(|_| format!("{host} is no name"))?;
-    let session = ClientConnection::new(Arc::new(settings), name)
-        .map_err(|why| format!("{host} cannot be asked over TLS: {why}"))?;
+    let name = or_why(ServerName::try_from(host.clone()), host, "is no name")?;
+    let session = ClientConnection::new(Arc::new(settings), name);
+    let session = or_why(session, host, "cannot be asked over TLS")?;
     let mut stream = StreamOwned::new(session, stream);
-    stream
-        .write_all(&asked.written())
-        .and_then(|()| stream.flush())
-        .map_err(|why| format!("{host} did not take the request: {why}"))?;
-    status(&mut stream).map_err(|why| format!("{host} did not answer the request: {why}"))
+    let taken = stream.write_all(&asked.written());
+    or_why(taken, host, "did not take the request")?;
+    or_why(stream.flush(), host, "did not take the request")?;
+    or_why(status(&mut stream), host, "did not answer the request")
+}
+
+/// What `came`, or that `who` is or does `what`, and why.
+fn or_why<T, W: Display>(came: Result<T, W>, who: &str, what: &str) -> Result<T, String> {
+    came.map_err(|why| format!("{who} {what}: {why}"))
 }
 
 /// What holds a host's certificate to the authorities `roots` lists.
 fn trusting(roots: &Path) -> Result<ClientConfig, String> {
-    let unread = |why: String| {
-        format!(
-            "the authorities at {} cannot be read: {why}",
-            roots.display()
-        )
-    };
+    let who = format!("the authorities at {}", roots.display());
     let mut held = RootCertStore::empty();
-    let listed = CertificateDer::pem_file_iter(roots).map_err(|why| unread(why.to_string()))?;
+    let listed = or_why(CertificateDer::pem_file_iter(roots), &who, "cannot be read")?;
     held.add_parsable_certificates(listed.flatten());
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map(|settings| settings.with_root_certificates(held).with_no_client_auth())
-        .map_err(|why| unread(why.to_string()))
+    let settings =
+        ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions();
+    Ok(or_why(settings, &who, "cannot be asked over TLS with")?
+        .with_root_certificates(held)
+        .with_no_client_auth())
 }
 
 /// Every address `host` stands for, each a public one.
 fn outside(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
-    let found = (host, port)
-        .to_socket_addrs()
-        .map_err(|why| format!("{host} cannot be found: {why}"))?;
+    let found = or_why((host, port).to_socket_addrs(), host, "cannot be found")?;
     public(host, found.collect())
 }
 
@@ -238,7 +237,7 @@ fn connected(addresses: &[SocketAddr]) -> std::io::Result<TcpStream> {
 
 /// A connection to `host`, at the first of its `addresses` that takes one.
 fn straight(host: &str, addresses: &[SocketAddr]) -> Result<TcpStream, String> {
-    connected(addresses).map_err(|why| format!("{host} does not answer: {why}"))
+    or_why(connected(addresses), host, "does not answer")
 }
 
 /// A connection to the host of `asked` through the egress at `host` and `port`.
