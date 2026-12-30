@@ -20,6 +20,14 @@ socket2 = { version = "0.6.5", features = ["all"] }
 # The ranges nothing reaches, from the core at the commit the train releases this build
 # with (ADR-0033), so the fence and the core's check on a name refuse the same ones.
 lemonfiber-outward = { git = "https://github.com/lemonfiber/lemonfiber", rev = "99865f3c4236b84778a369ecef888b15ca28e89f" }
+# Asking a host outside whether it takes a secret means a real TLS connection. Over
+# aws-lc-rs, preferring a post-quantum key exchange where the host offers one, as the core.
+# The host is held to the authorities the image carries.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+
+[dev-dependencies]
+# The certificate of the host a test asks, made for that test alone.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 
 [lints.rust]
 unsafe_code = "forbid"

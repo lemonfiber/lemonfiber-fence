@@ -32,6 +32,9 @@
 //! standard input, becomes that program, a guard, with them, and leaves itself beside it as
 //! `fence tried`, which prints `taken` and the address the guard's tunnel comes out at,
 //! `refused`, or `silent` and why, and ends the guard. Run as `fence
+//! present <standing>`, it reads one request holding a secret from standard input, asks the
+//! host it names once its network is held as the standing says, and prints `answered` and the
+//! status, or `silent` and why. Run as `fence
 //! render-group`, it prints the id of the group owning the host's
 //! render devices, or nothing where there are none, and installs nothing. Run as `fence
 //! ask <method> <port> <path>`, it asks the service on `127.0.0.1` at that port, prints
@@ -44,6 +47,7 @@ mod discovery;
 mod names;
 mod opening;
 mod passes;
+mod presenting;
 mod reaching;
 mod refusals;
 mod render_group;
@@ -114,6 +118,7 @@ fn main() -> ExitCode {
         Some("wait") => wait(&given()),
         Some("try") => trying(&given()),
         Some("tried") => tried(&given()),
+        Some("present") => present(&given()),
         Some("render-group") => match render_group::asked(&render_group::listed) {
             Ok(group) => {
                 if let Some(group) = group {
@@ -157,7 +162,8 @@ fn unknown(other: &str) -> ExitCode {
     eprintln!(
         "fence: {other:?} is not a command; run it with none, with `stack`, with `health`, with \
          `nftables`, with `addresses`, with `gateway`, with `reach`, with `program`, with \
-         `resolver`, with `wait`, with `try`, with `tried`, with `render-group` or with `ask`"
+         `resolver`, with `wait`, with `try`, with `tried`, with `present`, with \
+         `render-group` or with `ask`"
     );
     ExitCode::from(2)
 }
@@ -323,6 +329,57 @@ fn tried(given: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+/// Print the status the host of the request handed over standard input answers, asked once the
+/// network is held as `given` says, or why it answered none in time.
+fn present(given: &[String]) -> ExitCode {
+    let mut handed = Vec::new();
+    let asked = presenting::standing(given).and_then(|standing| {
+        std::io::stdin()
+            .take(trying::LOGIN_MOST)
+            .read_to_end(&mut handed)
+            .map_err(|why| format!("what was handed over cannot be read: {why}"))?;
+        Ok((standing, presenting::asked(trying::settings(&handed)?)?))
+    });
+    let (standing, asked) = match asked {
+        Ok(asked) => asked,
+        Err(why) => return refused(&why),
+    };
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let answered = held_as(standing)
+            .and_then(|()| presenting::answered(&asked, std::path::Path::new(presenting::ROOTS)));
+        tell.send(answered)
+    });
+    let answered = told
+        .recv_timeout(presenting::TRIED_WITHIN)
+        .unwrap_or_else(|_| {
+            Err(format!(
+                "nothing was answered within {} seconds",
+                presenting::TRIED_WITHIN.as_secs()
+            ))
+        });
+    println!("{}", presenting::said(&answered));
+    ExitCode::from(u8::from(answered.is_err()))
+}
+
+/// Have the network held as `standing` says before anything is asked from it.
+fn held_as(standing: presenting::Standing) -> Result<(), String> {
+    match standing {
+        presenting::Standing::Open => Ok(()),
+        presenting::Standing::Guarded => waiting::held(std::path::Path::new(waiting::INTERFACES)),
+        presenting::Standing::Refusing => {
+            let addresses = handed(rules::HOST_ADDRESSES)
+                .and_then(|said| rules::host_addresses(said.as_deref()))?;
+            applying::applied(
+                &applying::NFT,
+                rules::TABLE,
+                &rules::ruleset(rules::TABLE, &addresses, None),
+                applying::Held::Refusing,
+            )
+        }
+    }
 }
 
 /// The guard a try is beside: the first process of its container.
