@@ -162,7 +162,8 @@ fn unknown(other: &str) -> ExitCode {
     eprintln!(
         "fence: {other:?} is not a command; run it with none, with `stack`, with `health`, with \
          `nftables`, with `addresses`, with `gateway`, with `reach`, with `program`, with \
-         `resolver`, with `wait`, with `try`, with `tried`, with `present`, with `render-group` or with `ask`"
+         `resolver`, with `wait`, with `try`, with `tried`, with `present`, with \
+         `render-group` or with `ask`"
     );
     ExitCode::from(2)
 }
