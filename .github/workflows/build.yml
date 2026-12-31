@@ -893,7 +893,8 @@ jobs:
             -keyout "$keys/ovpn-ca.key" -out ovpn-ca.crt 2>/dev/null
           openssl req "${curve[@]}" -subj /CN=vpn.example -keyout "$keys/ovpn.key" 2>/dev/null |
             openssl x509 -req -days 2 -CA ovpn-ca.crt -CAkey "$keys/ovpn-ca.key" -CAcreateserial \
-              -extfile <(echo 'extendedKeyUsage=serverAuth') -out ovpn.crt 2>/dev/null
+              -extfile <(printf '%s\n' keyUsage=digitalSignature extendedKeyUsage=serverAuth) \
+              -out ovpn.crt 2>/dev/null
           cat > who-may.sh <<P
           #!/bin/sh
           [ "\$(cat "\$1")" = "someone
@@ -956,6 +957,14 @@ jobs:
             echo "$written"
             [ "$said" = "$wanted" ] || { echo "::error::answered '${said}', not '${wanted}'"; failed=1; }
           done
+          if [ "$failed" = 1 ]; then
+            echo "what the guard writes, started on its own with the right login:"
+            timeout 40 docker run --rm --cap-add NET_ADMIN --device /dev/net/tun --tmpfs /etc/openvpn \
+              -e VPN_SERVICE_PROVIDER=custom -e VPN_TYPE=openvpn -e OPENVPN_USER=someone \
+              -e OPENVPN_CUSTOM_CONFIG=/gluetun/custom.conf -e OPENVPN_PASSWORD_SECRETFILE=/held \
+              -v "$keys/ovpn-good:/held:ro" -v "$PWD/custom.conf:/gluetun/custom.conf:ro" \
+              "$GLUETUN" 2>&1 | sed "s/$(cat "$keys/ovpn-good")/(the password)/g" | tail -60 || true
+          fi
           exit "$failed"
       - name: A secret is taken or refused by its host, asked from the network of its service
         run: |
