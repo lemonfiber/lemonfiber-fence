@@ -9,7 +9,7 @@ use socket2::{Domain, Socket, Type};
 
 use super::{
     addressed, became, because, ethernet, handed_back, judged, kept, listening, look, named,
-    refused_at, told, until, whole, Asked, Held, Pace, Sent, Unstarted,
+    received, refused_at, told, until, whole, Asked, Held, Pace, Sent, Unstarted,
 };
 
 fn given(words: &[&str]) -> Vec<String> {
@@ -161,6 +161,36 @@ fn an_interfaces_addresses_are_read_from_the_kernel() {
     for six in [false, true] {
         assert_eq!(addressed("nothing0", six), Ok(false));
     }
+}
+
+/// What an Ethernet interface or the loopback received is no tunnel's, and one that cannot be
+/// read is not taken for one that received nothing.
+#[test]
+fn only_what_a_tunnel_received_counts_as_received() -> std::io::Result<()> {
+    let listed = Listed::of(
+        "received",
+        &[
+            ("eth0", "1", "2"),
+            ("lo", "772", "1"),
+            ("wg0", "65534", "3"),
+        ],
+    )?;
+    let counted = |name: &str, bytes: &str| {
+        let at = listed.at().join(name).join("statistics");
+        std::fs::create_dir_all(&at)?;
+        std::fs::write(at.join("rx_bytes"), bytes)
+    };
+    counted("eth0", "900\n")?;
+    counted("lo", "900\n")?;
+    assert!(received(listed.at()).is_err_and(|why| why.contains("wg0")));
+    counted("wg0", "0\n")?;
+    assert_eq!(received(listed.at()), Ok(false));
+    assert!(crate::trying::carried(listed.at()).is_err_and(|why| why.contains("nothing")));
+    counted("wg0", "92\n")?;
+    assert_eq!(crate::trying::carried(listed.at()), Ok(None));
+    let beyond = Listed::of("beyond", &[("eth0", "1", "99999999999")])?;
+    assert!(ethernet(beyond.at()).is_err_and(|why| why.contains("eth0")));
+    Ok(())
 }
 
 /// The Ethernet interfaces are listed, and neither loopback nor a tunnel; one that cannot be

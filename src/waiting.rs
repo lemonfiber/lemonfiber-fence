@@ -22,7 +22,7 @@ use std::io::IoSlice;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
@@ -67,6 +67,9 @@ pub const REFUSED: &str = "refused";
 /// The kind the kernel gives an Ethernet interface, which leads out of the namespace without
 /// a tunnel.
 const ETHERNET: u32 = 1;
+
+/// The kind it gives the loopback.
+const LOOPBACK: u32 = 772;
 
 /// The addresses asked for: documentation, which nothing has and every guard refuses.
 const NOBODY_V4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
@@ -377,24 +380,66 @@ fn numbered(why: std::io::Error) -> Errno {
 ///
 /// Where they cannot be listed, or one of them cannot be read.
 fn ethernet(listed: &Path) -> Result<Vec<(String, u32)>, String> {
-    let unlisted = |why| format!("the network's interfaces cannot be listed: {why}");
     let mut found = Vec::new();
-    for entry in std::fs::read_dir(listed).map_err(unlisted)? {
-        let entry = entry.map_err(unlisted)?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let number = |of: &str| {
-            std::fs::read_to_string(entry.path().join(of))
-                .ok()
-                .and_then(|said| said.trim().parse::<u32>().ok())
-                .ok_or_else(|| format!("the interface {name} cannot be read"))
-        };
-        if number("type")? == ETHERNET {
-            let index = number("ifindex")?;
+    for (name, at) in interfaces(listed)? {
+        if number(&at, "type")? == u64::from(ETHERNET) {
+            let index = u32::try_from(number(&at, "ifindex")?)
+                .map_err(|_| format!("the interface {name} has no number"))?;
             found.push((name, index));
         }
     }
     found.sort();
     Ok(found)
+}
+
+/// Whether an interface listed at `listed` that is neither an Ethernet one nor the loopback
+/// received anything: the tunnel's own, which only its far end sends to.
+///
+/// # Errors
+///
+/// Where they cannot be listed, or one of them cannot be read.
+pub fn received(listed: &Path) -> Result<bool, String> {
+    for (_, at) in interfaces(listed)? {
+        let kind = number(&at, "type")?;
+        if ![ETHERNET, LOOPBACK].map(u64::from).contains(&kind)
+            && number(&at, "statistics/rx_bytes")? > 0
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Each interface listed at `listed`, by name, and where the kernel describes it.
+///
+/// # Errors
+///
+/// Where they cannot be listed.
+fn interfaces(listed: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    let unlisted = |why| format!("the network's interfaces cannot be listed: {why}");
+    std::fs::read_dir(listed)
+        .map_err(unlisted)?
+        .map(|entry| {
+            let entry = entry.map_err(unlisted)?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            Ok((name, entry.path()))
+        })
+        .collect()
+}
+
+/// The number the kernel gives `of` of the interface described at `at`.
+///
+/// # Errors
+///
+/// Where it cannot be read.
+fn number(at: &Path, of: &str) -> Result<u64, String> {
+    std::fs::read_to_string(at.join(of))
+        .ok()
+        .and_then(|said| said.trim().parse().ok())
+        .ok_or_else(|| {
+            let name = at.file_name().unwrap_or_default().to_string_lossy();
+            format!("the interface {name} cannot be read")
+        })
 }
 
 /// Whether the interface `name` has an address reaching beyond its own link, over IPv6 where

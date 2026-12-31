@@ -94,7 +94,10 @@ with the address the tunnel comes out at, or alone where what answered was no ad
 where a line the guard wrote holds `<refusal>`, which is `-` for a guard that writes none; and
 `silent` with the last reason once `<seconds>` have passed. A wrong WireGuard key and a server
 that is not there are both silent, since WireGuard answers neither. Nothing the guard writes is
-passed on. It then tells the guard to end, whether or not lemonfiber is still there.
+passed on. With `-` in place of the addresses it asks nobody: it prints `taken` once the
+tunnel's own interface received something while every other way out is refused, which only the
+tunnel's far end can have sent. It then tells the guard to end, whether or not lemonfiber is
+still there.
 
 Asked to report its refusals, a fence held inside the stack also holds a let-through: each
 name it is handed with a port, looked up once at start in the namespace's own `/etc/hosts`.
