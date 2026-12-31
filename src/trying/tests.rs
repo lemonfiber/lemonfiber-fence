@@ -52,6 +52,18 @@ fn a_try_names_what_is_watched_for_and_the_guard() {
     );
 }
 
+/// Told to ask nobody, a try names no address and is written the same way again.
+#[test]
+fn a_try_may_ask_nobody() {
+    let given = words(&["60", "AUTH_FAILED", "-"]);
+    let asking = watched(&given);
+    assert_eq!(
+        asking.as_ref().map(|one| one.addresses.clone()),
+        Ok(Vec::new())
+    );
+    assert_eq!(asking.map(|one| one.arguments()), Ok(given));
+}
+
 /// Anything short of one is refused, and an address is one a fetch cannot read as anything else.
 #[test]
 fn what_is_not_a_whole_try_is_refused() {
@@ -61,6 +73,8 @@ fn what_is_not_a_whole_try_is_refused() {
         &["--", "/init"],
         &["60", "--", "/init"],
         &["60", "-", "--", "/init"],
+        &["60", "-", "-", "https://one.example", "--", "/init"],
+        &["60", "-", "https://one.example", "-", "--", "/init"],
         &["0", "-", "https://one.example", "--", "/init"],
         &["601", "-", "https://one.example", "--", "/init"],
         &["a", "-", "https://one.example", "--", "/init"],

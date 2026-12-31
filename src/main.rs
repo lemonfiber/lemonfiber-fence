@@ -31,7 +31,8 @@
 //! try <seconds> <refusal> <address>… -- <program> <argument>…`, it reads settings from
 //! standard input, becomes that program, a guard, with them, and leaves itself beside it as
 //! `fence tried`, which prints `taken` and the address the guard's tunnel comes out at,
-//! `refused`, or `silent` and why, and ends the guard. Run as `fence
+//! `refused`, or `silent` and why, and ends the guard. With `-` in place of the addresses it
+//! asks nobody, and prints `taken` once the tunnel itself received something. Run as `fence
 //! present <standing>`, it reads one request holding a secret from standard input, asks the
 //! host it names once its network is held as the standing says, and prints `answered` and the
 //! status, or `silent` and why. Run as `fence
@@ -320,7 +321,13 @@ fn tried(given: &[String]) -> ExitCode {
     let came_to = trying::came_to(
         (watched.within, trying::BETWEEN),
         &|| waiting::held(listed),
-        &|| trying::asked(trying::FETCHES, &watched.addresses),
+        &|| {
+            if watched.addresses.is_empty() {
+                trying::carried(listed)
+            } else {
+                trying::asked(trying::FETCHES, &watched.addresses)
+            }
+        },
         &|| heard.load(std::sync::atomic::Ordering::Acquire),
     );
     println!("{}", came_to.said());

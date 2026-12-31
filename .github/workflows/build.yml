@@ -751,7 +751,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      GLUETUN: qmcgaw/gluetun@sha256:fa19cc76b2af13d57a8d3dc3066f2ada061b1c761b8aecf989b3877c0486e027
+      GLUETUN: qmcgaw/gluetun@sha256:b395fc6795b153dbbbee49e30a44b3684dc111e924d4ccdf0b48d9c42a40a3f6
       WIREGUARD: ghcr.io/lemonfiber/wireguard@sha256:aaf52a2ae2af300d2ced488716c7f3fd12548a3de3c706a03798a643e74135e4
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -841,24 +841,26 @@ jobs:
             fi
           }
           tried() {
-            local guard=$1 key=$2 port=$3 image start
+            local guard=$1 key=$2 port=$3 asked=$4 image start
             if [ "$guard" = gluetun ]; then image=$GLUETUN; else image=$WIREGUARD; fi
             start=$(docker image inspect -f '{{json .Config.Entrypoint}}' "$image" | jq -r '.[]')
             login "$guard" "$key" "$port" | docker run -i --name tried --cap-drop ALL \
               --cap-add NET_ADMIN --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER \
               --cap-add SETGID --cap-add SETUID --cap-add NET_RAW --device /dev/net/tun \
               --sysctl net.ipv4.conf.all.src_valid_mark=1 --tmpfs /config --tmpfs /run:exec \
+              --tmpfs /etc/openvpn \
               --log-driver none -v fence-program:/lemonfiber:ro --entrypoint /lemonfiber/fence \
               --add-host who.example:198.51.100.10 \
               -v "$RUNNER_TEMP/who.crt:/etc/ssl/certs/ca-certificates.crt:ro" \
-              "$image" try 60 - https://who.example:8443/ -- "$start"
+              "$image" try 60 - "$asked" -- "$start"
           }
-          failed=0
+          failed=0 who=https://who.example:8443/
           for guard in gluetun wireguard; do
-            for case in "good 51820 taken" "wrong 51820 silent" "good 51821 silent"; do
-              read -r key port expected <<<"$case"
+            for case in "good 51820 $who taken 203.0.113.10" "wrong 51820 $who silent: *" \
+              "good 51821 $who silent: *" "good 51820 - taken" "wrong 51820 - silent: *"; do
+              read -r key port asked wanted <<<"$case"
               began=$(date +%s%N); code=0
-              said=$(tried "$guard" "$key" "$port" 2> "$RUNNER_TEMP/complained") || code=$?
+              said=$(tried "$guard" "$key" "$port" "$asked" 2> "$RUNNER_TEMP/complained") || code=$?
               took=$(( ($(date +%s%N) - began) / 1000000 ))
               held=$(cat "$keys/$key"); shown=$(docker inspect tried)
               complained=$(cat "$RUNNER_TEMP/complained")
@@ -871,13 +873,88 @@ jobs:
                 echo "::error::the key $guard was tried with is in $leaked"; failed=1
                 continue
               fi
-              echo "$guard, key $key, port $port: '${said}', exit $code, $took ms"
+              echo "$guard, key $key, port $port, asked $asked: '${said}', exit $code, $took ms"
               echo "$complained"
               [ "$took" -lt 90000 ] || { echo "::error::$guard was tried for $took ms, asked for 60 s"; failed=1; }
-              if [ "$expected" = taken ]; then wanted='taken 203.0.113.10'; else wanted='silent: *'; fi
               # shellcheck disable=SC2053
               [[ "$said" == $wanted ]] || { echo "::error::$guard answered '${said}', not '${wanted}'"; failed=1; }
             done
+          done
+          exit "$failed"
+      - name: A user name and password open an OpenVPN tunnel, and wrong ones are refused
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -q openvpn >/dev/null
+          sudo modprobe tun
+          keys="$RUNNER_TEMP/keys"; cd "$RUNNER_TEMP"
+          for held in ovpn-good ovpn-wrong; do openssl rand -hex 16 > "$keys/$held"; done
+          curve=(-newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes)
+          openssl req -x509 "${curve[@]}" -days 2 -subj '/CN=a vpn authority' \
+            -keyout "$keys/ovpn-ca.key" -out ovpn-ca.crt 2>/dev/null
+          openssl req "${curve[@]}" -subj /CN=vpn.example -keyout "$keys/ovpn.key" 2>/dev/null |
+            openssl x509 -req -days 2 -CA ovpn-ca.crt -CAkey "$keys/ovpn-ca.key" -CAcreateserial \
+              -extfile <(echo 'extendedKeyUsage=serverAuth') -out ovpn.crt 2>/dev/null
+          cat > who-may.sh <<P
+          #!/bin/sh
+          [ "\$(cat "\$1")" = "someone
+          $(cat "$keys/ovpn-good")" ]
+          P
+          chmod 755 who-may.sh
+          cat > ovpn-server.conf <<P
+          port 1194
+          proto udp4
+          dev tun9
+          topology subnet
+          server 10.65.0.0 255.255.255.0
+          ca $PWD/ovpn-ca.crt
+          cert $PWD/ovpn.crt
+          key $keys/ovpn.key
+          dh none
+          verify-client-cert none
+          username-as-common-name
+          script-security 2
+          auth-user-pass-verify $PWD/who-may.sh via-file
+          push "redirect-gateway def1"
+          keepalive 5 30
+          P
+          sudo ip netns exec vpn iptables -t nat -A POSTROUTING -s 10.65.0.0/24 -o eth0 -j MASQUERADE
+          sudo ip netns exec vpn sh -c "exec openvpn --config '$PWD/ovpn-server.conf' > '$PWD/ovpn.log' 2>&1" &
+          {
+            printf '%s\n' client 'dev tun' 'proto udp' 'remote 203.0.113.10 1194' nobind persist-key \
+              auth-user-pass 'remote-cert-tls server' '<ca>'
+            cat ovpn-ca.crt; echo '</ca>'
+          } > custom.conf
+          chmod 644 custom.conf
+          start=$(docker image inspect -f '{{json .Config.Entrypoint}}' "$GLUETUN" | jq -r '.[]')
+          setting() { printf '%s=%s\0' "$1" "$2"; }
+          tried() {
+            { setting VPN_SERVICE_PROVIDER custom; setting VPN_TYPE openvpn
+              setting OPENVPN_CUSTOM_CONFIG /gluetun/custom.conf
+              setting OPENVPN_USER someone; setting OPENVPN_PASSWORD "$(cat "$keys/$1")"
+            } | docker run -i --name tried --cap-drop ALL --cap-add NET_ADMIN --cap-add CHOWN \
+              --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add SETGID --cap-add SETUID \
+              --security-opt no-new-privileges:true --device /dev/net/tun --tmpfs /run:exec \
+              --tmpfs /etc/openvpn --log-driver none -v fence-program:/lemonfiber:ro \
+              --entrypoint /lemonfiber/fence --add-host who.example:198.51.100.10 \
+              -v "$PWD/custom.conf:/gluetun/custom.conf:ro" \
+              -v "$PWD/who.crt:/etc/ssl/certs/ca-certificates.crt:ro" \
+              "$GLUETUN" try 60 AUTH_FAILED "$2" -- "$start"
+          }
+          failed=0
+          for case in "ovpn-good https://who.example:8443/ taken 203.0.113.10" "ovpn-good - taken" \
+            "ovpn-wrong - refused"; do
+            read -r key asked wanted <<<"$case"
+            began=$(date +%s%N)
+            said=$(tried "$key" "$asked" 2> complained) || true
+            took=$(( ($(date +%s%N) - began) / 1000000 ))
+            held=$(cat "$keys/$key"); shown=$(docker inspect tried)
+            written=$(docker diff tried); docker rm -fv tried >/dev/null
+            case "$said$shown$(cat complained)" in
+              *"$held"*) echo "::error::the password is shown, asked $asked"; failed=1; continue;;
+            esac
+            echo "$key, asked $asked: '${said}', $took ms"; cat complained
+            echo "$written"
+            [ "$said" = "$wanted" ] || { echo "::error::answered '${said}', not '${wanted}'"; failed=1; }
           done
           exit "$failed"
       - name: A secret is taken or refused by its host, asked from the network of its service
@@ -944,4 +1021,4 @@ jobs:
           exit "$failed"
       - name: What answered, where one did not come out as expected
         if: failure()
-        run: sudo cat "$RUNNER_TEMP/who.log"
+        run: sudo sh -c "cat '$RUNNER_TEMP/who.log' '$RUNNER_TEMP/ovpn.log' 2>/dev/null"

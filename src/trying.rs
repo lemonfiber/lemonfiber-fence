@@ -9,12 +9,16 @@
 //! What runs beside it takes nobody's word that the tunnel is up. It asks the kernel, as a
 //! program that waits does, whether every way out but the tunnel is refused, and only then
 //! asks for the address the tunnel comes out at. What answers can have come through the
-//! tunnel alone. It reads what the guard writes, looks in it for the one refusal the guard is
+//! tunnel alone. Told to ask nobody, it reads instead whether the tunnel's own interface
+//! received anything, which only its far end can have sent: `WireGuard` counts nothing there
+//! from an end that does not know the key, and `OpenVPN` has no such interface before its login
+//! is taken. It reads what the guard writes, looks in it for the one refusal the guard is
 //! known to write, and passes none of it on. After its time it ends the guard, whether or not
 //! lemonfiber is still there.
 
 use std::io::{BufRead, Read};
 use std::net::IpAddr;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
@@ -24,6 +28,9 @@ const THEN: &str = "--";
 
 /// What the refusal is named where the guard writes none.
 const NONE: &str = "-";
+
+/// What is named in place of the addresses where nobody is to be asked.
+const NOBODY: &str = "-";
 
 /// The longest a try may be asked to take.
 const LONGEST: u64 = 600;
@@ -71,7 +78,7 @@ pub struct Watched {
     pub within: Duration,
     /// What a line the guard writes holds where its provider refused the login.
     pub refusal: Option<String>,
-    /// Each address that answers with the address it is asked from.
+    /// Each address that answers with the address it is asked from; none where nobody is asked.
     pub addresses: Vec<String>,
 }
 
@@ -85,6 +92,7 @@ impl Watched {
         ]
         .into_iter()
         .chain(self.addresses.iter().cloned())
+        .chain(self.addresses.is_empty().then(|| NOBODY.to_owned()))
         .collect()
     }
 }
@@ -113,12 +121,13 @@ pub fn named(given: &[String]) -> Result<Try, String> {
 ///
 /// # Errors
 ///
-/// Where it names no time in range, no refusal or `-`, or no address asked over HTTP.
+/// Where it names no time in range, no refusal or `-`, or neither an address asked over HTTP
+/// nor `-` alone.
 pub fn watched(given: &[String]) -> Result<Watched, String> {
     let wanted = || {
         format!(
             "a time from 1 to {LONGEST} seconds, the refusal the guard writes or `{NONE}`, and \
-             at least one http or https address are named"
+             at least one http or https address or `{NOBODY}` alone are named"
         )
     };
     let [within, refusal, addresses @ ..] = given else {
@@ -135,7 +144,12 @@ pub fn watched(given: &[String]) -> Result<Watched, String> {
             .any(|scheme| address.starts_with(scheme))
             && address.bytes().all(|byte| byte.is_ascii_graphic())
     };
-    if refusal.is_empty() || addresses.is_empty() || !addresses.iter().all(web) {
+    let addresses: &[String] = match addresses {
+        [nobody] if nobody == NOBODY => &[],
+        [] => return Err(wanted()),
+        every => every,
+    };
+    if refusal.is_empty() || !addresses.iter().all(web) {
         return Err(wanted());
     }
     Ok(Watched {
@@ -244,6 +258,19 @@ pub fn read(written: &mut dyn BufRead, refusal: Option<&str>, tell: &dyn Fn()) {
                 }
             }
         }
+    }
+}
+
+/// Whether an interface among those listed at `listed` that is a tunnel's received anything.
+///
+/// # Errors
+///
+/// That none did, or why they cannot be read.
+pub fn carried(listed: &Path) -> Result<Option<IpAddr>, String> {
+    if crate::waiting::received(listed)? {
+        Ok(None)
+    } else {
+        Err("the tunnel has received nothing".to_owned())
     }
 }
 
