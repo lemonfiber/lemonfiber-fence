@@ -15,7 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 getrandom = "0.4.3"
-nix = { version = "0.30", default-features = false, features = ["socket", "uio", "net", "signal"] }
+nix = { version = "0.32", default-features = false, features = ["socket", "uio", "net", "signal"] }
 socket2 = { version = "0.6.5", features = ["all"] }
 # The ranges nothing reaches, from the core at the commit the train releases this build
 # with (ADR-0033), so the fence and the core's check on a name refuse the same ones.
